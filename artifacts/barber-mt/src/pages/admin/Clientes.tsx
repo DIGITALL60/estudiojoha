@@ -246,7 +246,19 @@ export default function Clientes() {
   const [clientToDelete, setClientToDelete] = useState<Client | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [starMetric, setStarMetric] = useState<"revenue" | "count">("revenue");
-  const [starTimeframe, setStarTimeframe] = useState<"mes" | "historico">("mes");
+  const [starTimeframe, setStarTimeframe] = useState<"mes" | "mes_anterior" | "historico">("mes");
+
+  const getYearMonth = (offsetMonths = 0) => {
+    const d = new Date();
+    const target = new Date(d.getFullYear(), d.getMonth() + offsetMonths, 1);
+    return `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, "0")}`;
+  };
+
+  const prevMonthLabel = useMemo(() => {
+    const d = new Date();
+    const prev = new Date(d.getFullYear(), d.getMonth() - 1, 1);
+    return prev.toLocaleDateString("es-AR", { month: "long", year: "numeric" });
+  }, []);
 
   const fetchClients = async () => {
     try {
@@ -258,6 +270,19 @@ export default function Clientes() {
       const appsData = await appsRes.json();
       setClients(clientsData);
       setAppointments(appsData);
+
+      // Si empezó un nuevo mes y todavía no hay turnos completados este mes,
+      // mostrar automáticamente el ranking del mes anterior (o histórico) para no perderlo.
+      const completed = Array.isArray(appsData)
+        ? appsData.filter((a: AppointmentItem) => a.status === "completado")
+        : [];
+      const currentYM = getYearMonth(0);
+      const prevYM = getYearMonth(-1);
+      const hasCurrentMonth = completed.some((a: AppointmentItem) => a.date?.startsWith(currentYM));
+      if (!hasCurrentMonth && completed.length > 0) {
+        const hasPrevMonth = completed.some((a: AppointmentItem) => a.date?.startsWith(prevYM));
+        setStarTimeframe(hasPrevMonth ? "mes_anterior" : "historico");
+      }
     } catch (err) { console.error(err); }
     finally { setLoading(false); }
   };
@@ -316,16 +341,24 @@ export default function Clientes() {
     return clients.filter(c => (duplicateMap.get(cleanPhoneDigits(c.phone)) || 0) > 1).length;
   }, [clients, duplicateMap]);
 
+  const hasAnyCompletedAppointments = useMemo(
+    () => appointments.some((a) => a.status === "completado"),
+    [appointments]
+  );
+
   // Cliente Estrella / Top 3 Clientes (Solicitado por la dueña con estrella y premios)
   const starClients = useMemo(() => {
     if (clients.length === 0 || appointments.length === 0) return [];
-    const now = new Date();
-    const currentYearMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    const currentYearMonth = getYearMonth(0);
+    const prevYearMonth = getYearMonth(-1);
 
     const relevantApps = appointments.filter((a) => {
       if (a.status !== "completado") return false;
       if (starTimeframe === "mes") {
         return a.date && a.date.startsWith(currentYearMonth);
+      }
+      if (starTimeframe === "mes_anterior") {
+        return a.date && a.date.startsWith(prevYearMonth);
       }
       return true;
     });
@@ -408,7 +441,7 @@ export default function Clientes() {
         </div>
       }>
       {/* Top 3 Clientes Estrella (Solicitado por la dueña) */}
-      {starClients.length > 0 && (
+      {hasAnyCompletedAppointments && (
         <div className="bg-gradient-to-r from-amber-500/10 via-primary/5 to-transparent border border-amber-500/25 rounded-xl p-4 sm:p-5 mb-6 shadow-xs">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 pb-3 border-b border-border/40">
             <div className="flex items-center gap-2.5">
@@ -416,9 +449,13 @@ export default function Clientes() {
                 🏆
               </div>
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="text-sm font-bold text-foreground">
-                    Clientes Estrella {starTimeframe === "mes" ? "del Mes" : "Históricos"}
+                    {starTimeframe === "mes"
+                      ? "Clientes Estrella del Mes"
+                      : starTimeframe === "mes_anterior"
+                      ? `Clientes Estrella · ${prevMonthLabel.charAt(0).toUpperCase() + prevMonthLabel.slice(1)}`
+                      : "Clientes Estrella Históricos"}
                   </h3>
                   <span className="text-[10px] font-bold text-amber-500 bg-amber-500/15 border border-amber-500/25 px-2 py-0.5 rounded-full flex items-center gap-1">
                     <Star size={10} className="fill-amber-500" /> Top 3
@@ -459,6 +496,13 @@ export default function Clientes() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setStarTimeframe("mes_anterior")}
+                  className={`px-2.5 py-1 rounded-md font-semibold transition-all ${starTimeframe === "mes_anterior" ? "bg-amber-500 text-white shadow-2xs" : "text-muted-foreground hover:text-foreground"}`}
+                >
+                  Mes Anterior
+                </button>
+                <button
+                  type="button"
                   onClick={() => setStarTimeframe("historico")}
                   className={`px-2.5 py-1 rounded-md font-semibold transition-all ${starTimeframe === "historico" ? "bg-amber-500 text-white shadow-2xs" : "text-muted-foreground hover:text-foreground"}`}
                 >
@@ -468,73 +512,107 @@ export default function Clientes() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            {starClients.map((item, idx) => {
-              const medals = ["🥇", "🥈", "🥉"];
-              const rankTitles = ["Top 1 · Clienta Estrella", "Top 2", "Top 3"];
-              const cardBorder = [
-                "border-amber-500/40 bg-gradient-to-b from-amber-500/15 via-background/60 to-background",
-                "border-slate-400/30 bg-gradient-to-b from-slate-400/10 via-background/60 to-background",
-                "border-orange-500/30 bg-gradient-to-b from-orange-500/10 via-background/60 to-background",
-              ];
-
-              const rewardWaMsg = encodeURIComponent(
-                `¡Hola ${item.client.name}! 🏆 Te escribimos desde Estudio Joha para contarte que sos una de nuestras clientas estrella de este mes ⭐ Muchísimas gracias por tu confianza. ¡Queremos premiarte con un beneficio exclusivo en tu próximo turno! 🎁✨`
-              );
-
-              return (
-                <div
-                  key={item.client.id}
-                  className={`border rounded-xl p-3.5 flex flex-col justify-between shadow-xs transition-all ${cardBorder[idx] || cardBorder[1]}`}
+          {starClients.length === 0 ? (
+            <div className="py-6 text-center space-y-2.5 bg-background/40 rounded-lg border border-border/40 px-4">
+              <p className="text-xs text-muted-foreground">
+                {starTimeframe === "mes"
+                  ? "Todavía no hay turnos completados en este mes para armar el ranking."
+                  : "No se encontraron turnos completados en el mes anterior."}
+              </p>
+              <div className="flex items-center justify-center gap-2">
+                {starTimeframe === "mes" && (
+                  <button
+                    type="button"
+                    onClick={() => setStarTimeframe("mes_anterior")}
+                    className="text-xs font-semibold px-3 py-1.5 rounded-md bg-amber-500/15 text-amber-500 border border-amber-500/30 hover:bg-amber-500/25 transition-colors"
+                  >
+                    Ver ranking del Mes Anterior
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setStarTimeframe("historico")}
+                  className="text-xs font-semibold px-3 py-1.5 rounded-md bg-primary/15 text-primary border border-primary/30 hover:bg-primary/25 transition-colors"
                 >
-                  <div>
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-[10px] font-bold tracking-wider uppercase text-muted-foreground flex items-center gap-1.5">
-                        <span className="text-base">{medals[idx]}</span>
-                        <span>{rankTitles[idx]}</span>
-                      </span>
+                  Ver ranking Histórico
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {starClients.map((item, idx) => {
+                const medals = ["🥇", "🥈", "🥉"];
+                const rankTitles = ["Top 1 · Clienta Estrella", "Top 2", "Top 3"];
+                const cardBorder = [
+                  "border-amber-500/40 bg-gradient-to-b from-amber-500/15 via-background/60 to-background",
+                  "border-slate-400/30 bg-gradient-to-b from-slate-400/10 via-background/60 to-background",
+                  "border-orange-500/30 bg-gradient-to-b from-orange-500/10 via-background/60 to-background",
+                ];
+
+                const periodText =
+                  starTimeframe === "mes_anterior"
+                    ? `del mes de ${prevMonthLabel}`
+                    : starTimeframe === "historico"
+                    ? "históricas"
+                    : "de este mes";
+                const rewardWaMsg = encodeURIComponent(
+                  `¡Hola ${item.client.name}! 🏆 Te escribimos desde Estudio Joha para contarte que sos una de nuestras clientas estrella ${periodText} ⭐ Muchísimas gracias por tu confianza. ¡Queremos premiarte con un beneficio exclusivo en tu próximo turno! 🎁✨`
+                );
+
+                return (
+                  <div
+                    key={item.client.id}
+                    className={`border rounded-xl p-3.5 flex flex-col justify-between shadow-xs transition-all ${cardBorder[idx] || cardBorder[1]}`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-[10px] font-bold tracking-wider uppercase text-muted-foreground flex items-center gap-1.5">
+                          <span className="text-base">{medals[idx]}</span>
+                          <span>{rankTitles[idx]}</span>
+                        </span>
+                        {item.client.phone && (
+                          <a
+                            href={`https://wa.me/${item.client.phone.replace(/\D/g, "")}?text=${rewardWaMsg}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-[10px] bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-500 border border-emerald-500/30 px-2 py-0.5 rounded-md font-bold flex items-center gap-1 transition-colors"
+                            title="Enviar felicitación y premio por WhatsApp"
+                          >
+                            <Gift size={11} /> Premiar WA
+                          </a>
+                        )}
+                      </div>
+
+                      <h4
+                        className="text-sm font-bold text-foreground hover:text-primary cursor-pointer truncate transition-colors"
+                        onClick={() => setHistoryClient(item.client)}
+                        title="Ver ficha completa"
+                      >
+                        {item.client.name}
+                      </h4>
+
                       {item.client.phone && (
-                        <a
-                          href={`https://wa.me/${item.client.phone.replace(/\D/g, "")}?text=${rewardWaMsg}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-[10px] bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-500 border border-emerald-500/30 px-2 py-0.5 rounded-md font-bold flex items-center gap-1 transition-colors"
-                          title="Enviar felicitación y premio por WhatsApp"
-                        >
-                          <Gift size={11} /> Premiar WA
-                        </a>
+                        <p className="text-[11px] text-muted-foreground font-mono flex items-center gap-1 mt-0.5">
+                          <Phone size={10} /> {item.client.phone}
+                        </p>
                       )}
                     </div>
 
-                    <h4
-                      className="text-sm font-bold text-foreground hover:text-primary cursor-pointer truncate transition-colors"
-                      onClick={() => setHistoryClient(item.client)}
-                      title="Ver ficha completa"
-                    >
-                      {item.client.name}
-                    </h4>
-
-                    {item.client.phone && (
-                      <p className="text-[11px] text-muted-foreground font-mono flex items-center gap-1 mt-0.5">
-                        <Phone size={10} /> {item.client.phone}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="flex items-center justify-between mt-3 pt-2.5 border-t border-border/40 text-xs">
-                    <div>
-                      <span className="text-muted-foreground block text-[9px] uppercase tracking-wider">Total Gastado</span>
-                      <span className="text-sm font-bold text-primary">${item.totalSpent.toLocaleString("es-AR")}</span>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-muted-foreground block text-[9px] uppercase tracking-wider">Servicios</span>
-                      <span className="text-xs font-bold text-foreground">{item.count} {item.count === 1 ? "turno" : "turnos"}</span>
+                    <div className="flex items-center justify-between mt-3 pt-2.5 border-t border-border/40 text-xs">
+                      <div>
+                        <span className="text-muted-foreground block text-[9px] uppercase tracking-wider">Total Gastado</span>
+                        <span className="text-sm font-bold text-primary">${item.totalSpent.toLocaleString("es-AR")}</span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-muted-foreground block text-[9px] uppercase tracking-wider">Servicios</span>
+                        <span className="text-xs font-bold text-foreground">{item.count} {item.count === 1 ? "turno" : "turnos"}</span>
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

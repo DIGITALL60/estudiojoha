@@ -183,8 +183,11 @@ export default function Caja() {
 
   const [editingAppointment, setEditingAppointment] = useState<{
     id: string;
+    clientId: string;
     clientName: string;
+    serviceId: string;
     serviceName: string;
+    duration: number;
     price: string;
     shopSales: string;
     paymentMethod: string;
@@ -193,6 +196,13 @@ export default function Caja() {
     time: string;
     notes: string;
   } | null>(null);
+
+  const [extraServicesToAdd, setExtraServicesToAdd] = useState<{
+    id: string;
+    serviceId: string;
+    professionalId: string;
+    price: string;
+  }[]>([]);
 
   // Estados de Calendario
   const [showCalendarPopover, setShowCalendarPopover] = useState(false);
@@ -209,6 +219,19 @@ export default function Caja() {
   } | null>(null);
   const [validatingVoucher, setValidatingVoucher] = useState(false);
   const [voucherError, setVoucherError] = useState("");
+
+  // Recargo por Transferencia (+10% por defecto)
+  const [transferSurchargePct, setTransferSurchargePct] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem("estudiojoha_transfer_surcharge_pct");
+      const parsed = saved !== null ? Number(saved) : 10;
+      return !isNaN(parsed) && parsed >= 0 ? parsed : 10;
+    } catch {
+      return 10;
+    }
+  });
+  const [applyTransferSurcharge, setApplyTransferSurcharge] = useState<boolean>(true);
+  const [manualBaseAmount, setManualBaseAmount] = useState<number | null>(null);
 
   const chosenServices = useMemo(() => {
     if (selectedServicesWithQty.length > 0) return selectedServicesWithQty;
@@ -240,6 +263,40 @@ export default function Caja() {
     }
     return servicesSubtotal;
   }, [quickAction, productsSubtotal, servicesSubtotal]);
+
+  const computeQuickFinalAmount = (
+    baseSubtotal: number,
+    discount: typeof appliedDiscount,
+    paymentMethod: string,
+    surchargeEnabled: boolean,
+    surchargePct: number,
+    splitMode = isSplitPayment
+  ) => {
+    const saved = discount ? Math.min(baseSubtotal, discount.amountSaved) : 0;
+    const afterDiscount = Math.max(0, baseSubtotal - saved);
+    const shouldApplySurcharge = !splitMode && paymentMethod === "Transferencia" && surchargeEnabled && surchargePct > 0;
+    const surchargeAmount = shouldApplySurcharge ? Math.round((afterDiscount * surchargePct) / 100) : 0;
+    return {
+      afterDiscount,
+      surchargeAmount,
+      finalAmount: afterDiscount + surchargeAmount,
+    };
+  };
+
+  const quickBaseAmount = activeSubtotal > 0
+    ? activeSubtotal
+    : (manualBaseAmount ?? (Number(newQuickApp.amount) || 0));
+
+  const transferSurchargePreview = useMemo(() => {
+    return computeQuickFinalAmount(
+      quickBaseAmount,
+      appliedDiscount,
+      newQuickApp.paymentMethod,
+      applyTransferSurcharge,
+      transferSurchargePct,
+      isSplitPayment
+    );
+  }, [quickBaseAmount, appliedDiscount, newQuickApp.paymentMethod, applyTransferSurcharge, transferSurchargePct, isSplitPayment]);
 
   const [selectedDate, setSelectedDate] = useState(getLocalDateString());
 
@@ -500,38 +557,60 @@ export default function Caja() {
     return acc;
   }, {} as Record<string, number>);
 
+  const getEffectiveBaseAmount = () => {
+    if (activeSubtotal > 0) return activeSubtotal;
+    if (manualBaseAmount !== null) return manualBaseAmount;
+    return Number(newQuickApp.amount) || 0;
+  };
+
   const applyPercentageDiscount = (pct: number, label: string) => {
-    const baseAmount = activeSubtotal > 0 ? activeSubtotal : Number(newQuickApp.amount) || 0;
+    const baseAmount = getEffectiveBaseAmount();
     if (baseAmount <= 0) {
       setVoucherError("Primero seleccioná un servicio o producto, o ingresá un monto.");
       return;
     }
     const saved = Math.round((baseAmount * pct) / 100);
-    setAppliedDiscount({
-      type: "percent",
+    const nextDiscount = {
+      type: "percent" as const,
       value: pct,
       label,
       amountSaved: saved,
-    });
-    setNewQuickApp(prev => ({ ...prev, amount: String(Math.max(0, baseAmount - saved)) }));
+    };
+    setAppliedDiscount(nextDiscount);
+    const { finalAmount } = computeQuickFinalAmount(
+      baseAmount,
+      nextDiscount,
+      newQuickApp.paymentMethod,
+      applyTransferSurcharge,
+      transferSurchargePct
+    );
+    setNewQuickApp(prev => ({ ...prev, amount: String(finalAmount) }));
     setDiscountInput("");
     setVoucherError("");
   };
 
   const applyFixedDiscount = (fixedVal: number, label: string) => {
-    const baseAmount = activeSubtotal > 0 ? activeSubtotal : Number(newQuickApp.amount) || 0;
+    const baseAmount = getEffectiveBaseAmount();
     if (baseAmount <= 0) {
       setVoucherError("Primero seleccioná un servicio o producto, o ingresá un monto.");
       return;
     }
     const saved = Math.min(baseAmount, fixedVal);
-    setAppliedDiscount({
-      type: "fixed",
+    const nextDiscount = {
+      type: "fixed" as const,
       value: fixedVal,
       label,
       amountSaved: saved,
-    });
-    setNewQuickApp(prev => ({ ...prev, amount: String(Math.max(0, baseAmount - saved)) }));
+    };
+    setAppliedDiscount(nextDiscount);
+    const { finalAmount } = computeQuickFinalAmount(
+      baseAmount,
+      nextDiscount,
+      newQuickApp.paymentMethod,
+      applyTransferSurcharge,
+      transferSurchargePct
+    );
+    setNewQuickApp(prev => ({ ...prev, amount: String(finalAmount) }));
     setDiscountInput("");
     setVoucherError("");
   };
@@ -540,7 +619,7 @@ export default function Caja() {
     const raw = discountInput.trim();
     if (!raw) return;
 
-    const baseAmount = activeSubtotal > 0 ? activeSubtotal : Number(newQuickApp.amount) || 0;
+    const baseAmount = getEffectiveBaseAmount();
     if (baseAmount <= 0) {
       setVoucherError("Primero seleccioná un servicio o producto, o ingresá un monto.");
       return;
@@ -592,7 +671,14 @@ export default function Caja() {
         };
 
         setAppliedDiscount(discountObj);
-        setNewQuickApp(prev => ({ ...prev, amount: String(Math.max(0, baseAmount - saved)) }));
+        const { finalAmount } = computeQuickFinalAmount(
+          baseAmount,
+          discountObj,
+          newQuickApp.paymentMethod,
+          applyTransferSurcharge,
+          transferSurchargePct
+        );
+        setNewQuickApp(prev => ({ ...prev, amount: String(finalAmount) }));
         setDiscountInput("");
         return;
       }
@@ -624,8 +710,16 @@ export default function Caja() {
     setAppliedDiscount(null);
     setDiscountInput("");
     setVoucherError("");
-    if (activeSubtotal > 0) {
-      setNewQuickApp(prev => ({ ...prev, amount: String(activeSubtotal) }));
+    const baseAmount = activeSubtotal > 0 ? activeSubtotal : (manualBaseAmount ?? 0);
+    if (baseAmount > 0) {
+      const { finalAmount } = computeQuickFinalAmount(
+        baseAmount,
+        null,
+        newQuickApp.paymentMethod,
+        applyTransferSurcharge,
+        transferSurchargePct
+      );
+      setNewQuickApp(prev => ({ ...prev, amount: String(finalAmount) }));
     }
   };
 
@@ -777,6 +871,10 @@ export default function Caja() {
         const discText = `[DESCUENTO] ${appliedDiscount.label} (-$${appliedDiscount.amountSaved.toLocaleString("es-AR")}). Original: $${originalSum.toLocaleString("es-AR")} -> Cobrado: $${totalEntered.toLocaleString("es-AR")}`;
         shopNotes = shopNotes ? `${shopNotes} ${discText}` : discText;
       }
+      if (!isSplitPayment && newQuickApp.paymentMethod === "Transferencia" && applyTransferSurcharge && transferSurchargePreview.surchargeAmount > 0) {
+        const surchargeText = `[RECARGO TRANSFERENCIA +${transferSurchargePct}%: +$${transferSurchargePreview.surchargeAmount.toLocaleString("es-AR")}]`;
+        shopNotes = shopNotes ? `${shopNotes} ${surchargeText}` : surchargeText;
+      }
 
       // Asignar un serviceId de referencia
       const shopServiceId = services.find(s => 
@@ -887,6 +985,8 @@ export default function Caja() {
         setAppliedDiscount(null);
         setDiscountInput("");
         setVoucherError("");
+        setManualBaseAmount(null);
+        setApplyTransferSurcharge(true);
         setNewQuickApp({ clientId: "", professionalId: "", serviceId: "", amount: "", paymentMethod: "Efectivo", time: "10:00" });
         alert("¡Venta de shop registrada exitosamente!");
         loadData();
@@ -931,6 +1031,9 @@ export default function Caja() {
     if (appliedDiscount) {
       discountNote = `[DESCUENTO] ${appliedDiscount.label} (-$${appliedDiscount.amountSaved.toLocaleString("es-AR")}). Original: $${originalSum.toLocaleString("es-AR")} -> Cobrado: $${totalEntered.toLocaleString("es-AR")}`;
     }
+    const surchargeNote = (!isSplitPayment && newQuickApp.paymentMethod === "Transferencia" && applyTransferSurcharge && transferSurchargePreview.surchargeAmount > 0)
+      ? `[RECARGO TRANSFERENCIA +${transferSurchargePct}%: +$${transferSurchargePreview.surchargeAmount.toLocaleString("es-AR")}]`
+      : "";
 
     // Cobro de Servicios con Pago Dividido (Múltiples Medios)
     if (isSplitPayment) {
@@ -1045,7 +1148,7 @@ export default function Caja() {
         chosen.map((srv, idx) => {
           const srvProfId = srv.professionalId || newQuickApp.professionalId;
           const qtyNote = (srv.qty || 1) > 1 ? `[CANTIDAD: ${srv.qty}]` : "";
-          const combinedNotes = [qtyNote, discountNote].filter(Boolean).join(" ");
+          const combinedNotes = [qtyNote, discountNote, surchargeNote].filter(Boolean).join(" ");
 
           return fetchAPI("/api/data/appointments", {
             method: "POST",
@@ -1084,6 +1187,8 @@ export default function Caja() {
       setAppliedDiscount(null);
       setDiscountInput("");
       setVoucherError("");
+      setManualBaseAmount(null);
+      setApplyTransferSurcharge(true);
       setNewQuickApp({ clientId: "", professionalId: "", serviceId: "", amount: "", paymentMethod: "Efectivo", time: "10:00" });
       alert(
         chosen.length > 1
@@ -1145,11 +1250,17 @@ export default function Caja() {
 
   const handleSaveEditAppointment = async () => {
     if (!editingAppointment) return;
+    if (extraServicesToAdd.some(s => !s.serviceId)) {
+      alert("Seleccioná el servicio en todas las filas agregadas o quitá las vacías.");
+      return;
+    }
     try {
       await fetchAPI(`/api/data/appointments/${editingAppointment.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          serviceId: editingAppointment.serviceId || undefined,
+          duration: editingAppointment.duration || undefined,
           price: Number(editingAppointment.price) || 0,
           shopSales: Number(editingAppointment.shopSales) || 0,
           paymentMethod: editingAppointment.paymentMethod,
@@ -1159,7 +1270,38 @@ export default function Caja() {
           notes: editingAppointment.notes || undefined,
         }),
       });
+
+      if (extraServicesToAdd.length > 0) {
+        if (!editingAppointment.clientId) {
+          alert("No se pudo identificar la clienta para agregar servicios adicionales.");
+          return;
+        }
+        await Promise.all(
+          extraServicesToAdd.map(extra => {
+            const srv = services.find(s => s.id === extra.serviceId);
+            return fetchAPI("/api/data/appointments", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                clientId: editingAppointment.clientId,
+                professionalId: extra.professionalId || editingAppointment.professionalId,
+                serviceId: extra.serviceId,
+                date: editingAppointment.date,
+                time: editingAppointment.time,
+                duration: srv?.duration || 30,
+                price: Number(extra.price) || 0,
+                shopSales: 0,
+                status: "completado",
+                paymentMethod: editingAppointment.paymentMethod,
+                notes: editingAppointment.notes || undefined,
+              }),
+            });
+          })
+        );
+      }
+
       setEditingAppointment(null);
+      setExtraServicesToAdd([]);
       loadData();
     } catch {
       alert("Error al guardar los cambios del cobro");
@@ -1654,10 +1796,15 @@ export default function Caja() {
                                   type="button"
                                   onClick={() => {
                                     const prof = professionals.find(p => p.name === a.professionalName || p.id === a.professionalId);
+                                    const srv = services.find(s => s.id === a.serviceId || s.name === a.serviceName);
+                                    setExtraServicesToAdd([]);
                                     setEditingAppointment({
                                       id: a.id,
+                                      clientId: a.clientId || "",
                                       clientName: a.clientName,
+                                      serviceId: a.serviceId || srv?.id || "",
                                       serviceName: a.serviceName,
+                                      duration: srv?.duration || 30,
                                       price: String(a.price || 0),
                                       shopSales: String(a.shopSales || 0),
                                       paymentMethod: a.paymentMethod || "Efectivo",
@@ -2165,25 +2312,27 @@ export default function Caja() {
                         selectedProducts={selectedProducts}
                         onChange={(prods) => {
                           setSelectedProducts(prods);
+                          setManualBaseAmount(null);
                           const sum = prods.reduce((acc, p) => acc + p.price * p.qty, 0);
+                          let nextDiscount = appliedDiscount;
                           if (appliedDiscount) {
-                            let saved = 0;
-                            if (appliedDiscount.type === "percent") {
-                              saved = Math.round((sum * appliedDiscount.value) / 100);
-                            } else {
-                              saved = Math.min(sum, appliedDiscount.value);
-                            }
-                            setAppliedDiscount(prev => prev ? { ...prev, amountSaved: saved } : null);
-                            setNewQuickApp(prev => ({
-                              ...prev,
-                              amount: sum > 0 ? String(Math.max(0, sum - saved)) : (prods.length === 0 ? "" : prev.amount)
-                            }));
-                          } else {
-                            setNewQuickApp(prev => ({
-                              ...prev,
-                              amount: sum > 0 ? String(sum) : (prods.length === 0 ? "" : prev.amount)
-                            }));
+                            const saved = appliedDiscount.type === "percent"
+                              ? Math.round((sum * appliedDiscount.value) / 100)
+                              : Math.min(sum, appliedDiscount.value);
+                            nextDiscount = { ...appliedDiscount, amountSaved: saved };
+                            setAppliedDiscount(nextDiscount);
                           }
+                          const { finalAmount } = computeQuickFinalAmount(
+                            sum,
+                            nextDiscount,
+                            newQuickApp.paymentMethod,
+                            applyTransferSurcharge,
+                            transferSurchargePct
+                          );
+                          setNewQuickApp(prev => ({
+                            ...prev,
+                            amount: sum > 0 ? String(finalAmount) : (prods.length === 0 ? "" : prev.amount)
+                          }));
                         }}
                         placeholder="🔍 Buscar producto de venta shop (ej: tips, aceite, antifaz...)..."
                       />
@@ -2199,27 +2348,28 @@ export default function Caja() {
                         onChange={(ids, selectedSrvs) => {
                           setSelectedServiceIds(ids);
                           setSelectedServicesWithQty(selectedSrvs);
+                          setManualBaseAmount(null);
                           const sum = selectedSrvs.reduce((acc, s) => acc + (s.price || 0) * (s.qty || 1), 0);
+                          let nextDiscount = appliedDiscount;
                           if (appliedDiscount) {
-                            let saved = 0;
-                            if (appliedDiscount.type === "percent") {
-                              saved = Math.round((sum * appliedDiscount.value) / 100);
-                            } else {
-                              saved = Math.min(sum, appliedDiscount.value);
-                            }
-                            setAppliedDiscount(prev => prev ? { ...prev, amountSaved: saved } : null);
-                            setNewQuickApp(prev => ({
-                              ...prev,
-                              serviceId: ids[0] || "",
-                              amount: sum > 0 ? String(Math.max(0, sum - saved)) : (ids.length === 0 ? "" : prev.amount)
-                            }));
-                          } else {
-                            setNewQuickApp(prev => ({
-                              ...prev,
-                              serviceId: ids[0] || "",
-                              amount: sum > 0 ? String(sum) : (ids.length === 0 ? "" : prev.amount)
-                            }));
+                            const saved = appliedDiscount.type === "percent"
+                              ? Math.round((sum * appliedDiscount.value) / 100)
+                              : Math.min(sum, appliedDiscount.value);
+                            nextDiscount = { ...appliedDiscount, amountSaved: saved };
+                            setAppliedDiscount(nextDiscount);
                           }
+                          const { finalAmount } = computeQuickFinalAmount(
+                            sum,
+                            nextDiscount,
+                            newQuickApp.paymentMethod,
+                            applyTransferSurcharge,
+                            transferSurchargePct
+                          );
+                          setNewQuickApp(prev => ({
+                            ...prev,
+                            serviceId: ids[0] || "",
+                            amount: sum > 0 ? String(finalAmount) : (ids.length === 0 ? "" : prev.amount)
+                          }));
                         }}
                         placeholder="🔍 Buscar servicios con tildes (podés tildar varios y asignar profesional)..."
                       />
@@ -2234,7 +2384,21 @@ export default function Caja() {
                       <div className="flex items-center gap-1 bg-muted/40 p-0.5 rounded border border-border/50 text-[10px]">
                         <button
                           type="button"
-                          onClick={() => setIsSplitPayment(false)}
+                          onClick={() => {
+                            setIsSplitPayment(false);
+                            const base = getEffectiveBaseAmount();
+                            if (base > 0) {
+                              const { finalAmount } = computeQuickFinalAmount(
+                                base,
+                                appliedDiscount,
+                                newQuickApp.paymentMethod,
+                                applyTransferSurcharge,
+                                transferSurchargePct,
+                                false
+                              );
+                              setNewQuickApp(prev => ({ ...prev, amount: String(finalAmount) }));
+                            }
+                          }}
                           className={`px-2 py-0.5 rounded transition-colors ${!isSplitPayment ? "bg-primary text-primary-foreground font-semibold" : "text-muted-foreground hover:text-foreground"}`}
                         >
                           Forma única
@@ -2243,8 +2407,18 @@ export default function Caja() {
                           type="button"
                           onClick={() => {
                             setIsSplitPayment(true);
-                            const totalVal = Number(newQuickApp.amount) || 0;
+                            const base = getEffectiveBaseAmount();
+                            const { finalAmount } = computeQuickFinalAmount(
+                              base,
+                              appliedDiscount,
+                              newQuickApp.paymentMethod,
+                              false,
+                              transferSurchargePct,
+                              true
+                            );
+                            const totalVal = finalAmount > 0 ? finalAmount : (Number(newQuickApp.amount) || 0);
                             if (totalVal > 0) {
+                              setNewQuickApp(prev => ({ ...prev, amount: String(totalVal) }));
                               const half = Math.round(totalVal / 2);
                               setPaymentSplits([
                                 { id: "1", method: "Efectivo", wallet: "Mercado Pago", amount: String(half) },
@@ -2260,39 +2434,129 @@ export default function Caja() {
                     </div>
 
                     {!isSplitPayment ? (
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <select
-                          value={newQuickApp.paymentMethod}
-                          onChange={e => setNewQuickApp(prev => ({ ...prev, paymentMethod: e.target.value }))}
-                          className="flex-1 bg-background border border-border rounded-md px-3 py-2 text-xs text-foreground focus:border-primary focus:outline-none"
-                        >
-                          <option value="Efectivo">💵 Efectivo</option>
-                          <option value="Transferencia">📱 Transferencia / Billetera</option>
-                          <option value="Tarjeta">💳 Tarjeta (Débito/Crédito)</option>
-                          <option value="Mercado Pago">📱 Mercado Pago (Directo)</option>
-                          <option value="Cuenta Corriente">📋 Cuenta Corriente</option>
-                        </select>
+                      <div className="space-y-2">
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <select
+                            value={newQuickApp.paymentMethod}
+                            onChange={e => {
+                              const nextMethod = e.target.value;
+                              const base = getEffectiveBaseAmount();
+                              if (activeSubtotal === 0 && manualBaseAmount === null && Number(newQuickApp.amount) > 0) {
+                                setManualBaseAmount(Number(newQuickApp.amount));
+                              }
+                              const effectiveBase = activeSubtotal > 0
+                                ? activeSubtotal
+                                : (manualBaseAmount ?? (Number(newQuickApp.amount) || 0));
+                              const { finalAmount } = computeQuickFinalAmount(
+                                effectiveBase,
+                                appliedDiscount,
+                                nextMethod,
+                                applyTransferSurcharge,
+                                transferSurchargePct,
+                                false
+                              );
+                              setNewQuickApp(prev => ({
+                                ...prev,
+                                paymentMethod: nextMethod,
+                                amount: effectiveBase > 0 ? String(finalAmount) : prev.amount,
+                              }));
+                            }}
+                            className="flex-1 bg-background border border-border rounded-md px-3 py-2 text-xs text-foreground focus:border-primary focus:outline-none"
+                          >
+                            <option value="Efectivo">💵 Efectivo</option>
+                            <option value="Transferencia">📱 Transferencia / Billetera</option>
+                            <option value="Tarjeta">💳 Tarjeta (Débito/Crédito)</option>
+                            <option value="Mercado Pago">📱 Mercado Pago (Directo)</option>
+                            <option value="Cuenta Corriente">📋 Cuenta Corriente</option>
+                          </select>
+
+                          {newQuickApp.paymentMethod === "Transferencia" && (
+                            <div className="flex-1 flex items-center gap-1.5">
+                              <select
+                                value={bankAccount}
+                                onChange={e => setBankAccount(e.target.value)}
+                                className="flex-1 bg-background border border-primary/50 text-foreground font-semibold rounded-md px-2.5 py-2 text-xs focus:border-primary focus:outline-none animate-in fade-in-50 duration-150"
+                              >
+                                {allWallets.map(w => (
+                                  <option key={w} value={w}>📱 {w}</option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => setShowWalletModal(true)}
+                                className="px-2 py-2 text-xs font-semibold bg-primary/10 text-primary border border-primary/20 rounded-md hover:bg-primary/20 transition-colors flex items-center gap-1 shadow-2xs whitespace-nowrap"
+                                title="Agregar nuevo medio de pago o billetera virtual"
+                              >
+                                <Plus size={13} />
+                                <span>Nuevo medio</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
 
                         {newQuickApp.paymentMethod === "Transferencia" && (
-                          <div className="flex-1 flex items-center gap-1.5">
-                            <select
-                              value={bankAccount}
-                              onChange={e => setBankAccount(e.target.value)}
-                              className="flex-1 bg-background border border-primary/50 text-foreground font-semibold rounded-md px-2.5 py-2 text-xs focus:border-primary focus:outline-none animate-in fade-in-50 duration-150"
-                            >
-                              {allWallets.map(w => (
-                                <option key={w} value={w}>📱 {w}</option>
-                              ))}
-                            </select>
-                            <button
-                              type="button"
-                              onClick={() => setShowWalletModal(true)}
-                              className="px-2 py-2 text-xs font-semibold bg-primary/10 text-primary border border-primary/20 rounded-md hover:bg-primary/20 transition-colors flex items-center gap-1 shadow-2xs whitespace-nowrap"
-                              title="Agregar nuevo medio de pago o billetera virtual"
-                            >
-                              <Plus size={13} />
-                              <span>Nuevo medio</span>
-                            </button>
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs">
+                            <label className="flex items-center gap-2 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={applyTransferSurcharge}
+                                onChange={e => {
+                                  const checked = e.target.checked;
+                                  setApplyTransferSurcharge(checked);
+                                  const base = getEffectiveBaseAmount();
+                                  if (base > 0) {
+                                    const { finalAmount } = computeQuickFinalAmount(
+                                      base,
+                                      appliedDiscount,
+                                      "Transferencia",
+                                      checked,
+                                      transferSurchargePct,
+                                      false
+                                    );
+                                    setNewQuickApp(prev => ({ ...prev, amount: String(finalAmount) }));
+                                  }
+                                }}
+                                className="rounded border-amber-500/50 text-amber-500 focus:ring-amber-500"
+                              />
+                              <span className="font-semibold text-foreground">
+                                Recargo por Transferencia
+                              </span>
+                              {applyTransferSurcharge && transferSurchargePreview.surchargeAmount > 0 && (
+                                <span className="text-[11px] font-bold text-amber-400">
+                                  (+${transferSurchargePreview.surchargeAmount.toLocaleString("es-AR")})
+                                </span>
+                              )}
+                            </label>
+
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10px] text-muted-foreground font-semibold">Recargo %:</span>
+                              <input
+                                type="number"
+                                min="0"
+                                max="100"
+                                step="1"
+                                value={transferSurchargePct}
+                                onChange={e => {
+                                  const pct = Math.max(0, Number(e.target.value) || 0);
+                                  setTransferSurchargePct(pct);
+                                  localStorage.setItem("estudiojoha_transfer_surcharge_pct", String(pct));
+                                  const base = getEffectiveBaseAmount();
+                                  if (base > 0 && applyTransferSurcharge) {
+                                    const { finalAmount } = computeQuickFinalAmount(
+                                      base,
+                                      appliedDiscount,
+                                      "Transferencia",
+                                      true,
+                                      pct,
+                                      false
+                                    );
+                                    setNewQuickApp(prev => ({ ...prev, amount: String(finalAmount) }));
+                                  }
+                                }}
+                                className="w-14 bg-background border border-amber-500/40 rounded px-1.5 py-0.5 text-xs text-center font-bold text-foreground focus:outline-none focus:border-primary"
+                              />
+                              <span className="text-xs font-bold text-muted-foreground">%</span>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -2355,6 +2619,28 @@ export default function Caja() {
                                 className="w-full bg-background border border-border rounded-md pl-6 pr-2 py-1.5 text-xs font-semibold text-foreground focus:border-primary focus:outline-none"
                               />
                             </div>
+
+                            {split.method === "Transferencia" && Number(split.amount) > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const currentSplitVal = Number(split.amount) || 0;
+                                  const extra = Math.round((currentSplitVal * transferSurchargePct) / 100);
+                                  const nextSplitVal = currentSplitVal + extra;
+                                  setPaymentSplits(prev =>
+                                    prev.map(item => item.id === split.id ? { ...item, amount: String(nextSplitVal) } : item)
+                                  );
+                                  setNewQuickApp(prev => ({
+                                    ...prev,
+                                    amount: String((Number(prev.amount) || 0) + extra),
+                                  }));
+                                }}
+                                className="px-2 py-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-400 border border-amber-500/30 text-[10px] font-bold whitespace-nowrap"
+                                title={`Sumar +${transferSurchargePct}% de recargo por transferencia`}
+                              >
+                                +{transferSurchargePct}%
+                              </button>
+                            )}
 
                             {paymentSplits.length > 1 && (
                               <button
@@ -2425,7 +2711,12 @@ export default function Caja() {
                   <div className="space-y-1">
                     <label className="text-[10px] font-bold tracking-wider uppercase text-muted-foreground block flex items-center justify-between h-4">
                       <span>{quickAction === "shop" ? "Monto venta shop" : "Monto a cobrar"}</span>
-                      {appliedDiscount && <span className="text-emerald-400 font-bold text-[9px]">con descuento</span>}
+                      <div className="flex items-center gap-1.5">
+                        {appliedDiscount && <span className="text-emerald-400 font-bold text-[9px]">con descuento</span>}
+                        {!isSplitPayment && newQuickApp.paymentMethod === "Transferencia" && applyTransferSurcharge && transferSurchargePct > 0 && (
+                          <span className="text-amber-400 font-bold text-[9px]">+{transferSurchargePct}% transf.</span>
+                        )}
+                      </div>
                     </label>
                     <div className="relative flex items-center">
                       <span className="absolute left-3 text-muted-foreground text-xs font-semibold">$</span>
@@ -2433,19 +2724,34 @@ export default function Caja() {
                         type="number"
                         placeholder={quickAction === "shop" ? "Monto Venta Shop" : "Monto Cobrado"}
                         value={newQuickApp.amount}
-                        onChange={e => setNewQuickApp(f => ({ ...f, amount: e.target.value }))}
+                        onChange={e => {
+                          const val = e.target.value;
+                          if (activeSubtotal === 0) {
+                            setManualBaseAmount(Number(val) || 0);
+                          }
+                          setNewQuickApp(f => ({ ...f, amount: val }));
+                        }}
                         className="w-full bg-background border border-border rounded-md pl-7 pr-3 py-2 text-xs font-semibold text-foreground focus:border-primary focus:outline-none"
                       />
                     </div>
                     {appliedDiscount ? (
                       <p className="text-[10px] text-muted-foreground flex items-center justify-between px-0.5 pt-0.5">
                         <span className="line-through text-muted-foreground/70">${activeSubtotal.toLocaleString("es-AR")}</span>
-                        <span className="text-emerald-400 font-semibold font-mono">Ahorro: -${appliedDiscount.amountSaved.toLocaleString("es-AR")}</span>
+                        <span className="text-emerald-400 font-semibold font-mono">
+                          Ahorro: -${appliedDiscount.amountSaved.toLocaleString("es-AR")}
+                          {!isSplitPayment && newQuickApp.paymentMethod === "Transferencia" && applyTransferSurcharge && transferSurchargePreview.surchargeAmount > 0
+                            ? ` · +$${transferSurchargePreview.surchargeAmount.toLocaleString("es-AR")} transf.`
+                            : ""}
+                        </span>
                       </p>
                     ) : (
-                      <p className="text-[10px] text-muted-foreground/50 px-0.5 pt-0.5">
+                      <p className="text-[10px] text-muted-foreground/60 px-0.5 pt-0.5">
                         {activeSubtotal > 0
-                          ? `Subtotal ${quickAction === "shop" ? "productos" : "servicios"}: $${activeSubtotal.toLocaleString("es-AR")}`
+                          ? `Subtotal ${quickAction === "shop" ? "productos" : "servicios"}: $${activeSubtotal.toLocaleString("es-AR")}${
+                              !isSplitPayment && newQuickApp.paymentMethod === "Transferencia" && applyTransferSurcharge && transferSurchargePreview.surchargeAmount > 0
+                                ? ` + $${transferSurchargePreview.surchargeAmount.toLocaleString("es-AR")} (+${transferSurchargePct}% transf.)`
+                                : ""
+                            }`
                           : "Ingreso directo"}
                       </p>
                     )}
@@ -2975,11 +3281,55 @@ export default function Caja() {
               </div>
 
               <div className="p-6 space-y-4 max-h-[75vh] overflow-y-auto">
+                <div>
+                  <label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block mb-1.5">
+                    Servicio Principal
+                  </label>
+                  <select
+                    value={editingAppointment.serviceId}
+                    onChange={e => {
+                      const nextId = e.target.value;
+                      const srv = services.find(s => s.id === nextId);
+                      setEditingAppointment(prev => prev ? {
+                        ...prev,
+                        serviceId: nextId,
+                        serviceName: srv ? srv.name : prev.serviceName,
+                        duration: srv?.duration || prev.duration,
+                        price: srv ? String(srv.price) : prev.price,
+                      } : null);
+                    }}
+                    className="w-full bg-background border border-border/80 rounded-lg px-3 py-2.5 text-xs text-foreground focus:outline-none focus:border-primary transition-all font-medium"
+                  >
+                    <option value="">Seleccionar servicio...</option>
+                    {services.map(s => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} — ${s.price.toLocaleString("es-AR")}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block mb-1.5">
-                      Monto Servicio ($)
-                    </label>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
+                        Monto Servicio ($)
+                      </label>
+                      {editingAppointment.paymentMethod.startsWith("Transferencia") && Number(editingAppointment.price) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const base = Number(editingAppointment.price) || 0;
+                            const updated = base + Math.round((base * transferSurchargePct) / 100);
+                            setEditingAppointment(prev => prev ? { ...prev, price: String(updated) } : null);
+                          }}
+                          className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30 hover:bg-amber-500/25"
+                          title={`Aplicar +${transferSurchargePct}% de recargo por transferencia`}
+                        >
+                          +{transferSurchargePct}%
+                        </button>
+                      )}
+                    </div>
                     <div className="relative flex items-center">
                       <span className="absolute left-3 text-muted-foreground text-xs font-semibold">$</span>
                       <input
@@ -3007,6 +3357,106 @@ export default function Caja() {
                   </div>
                 </div>
 
+                {/* Agregar servicios adicionales a esta clienta */}
+                <div className="bg-muted/20 border border-border/60 rounded-xl p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
+                      Servicios Adicionales
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const firstSrv = services[0];
+                        setExtraServicesToAdd(prev => [
+                          ...prev,
+                          {
+                            id: String(Date.now() + Math.random()),
+                            serviceId: firstSrv?.id || "",
+                            professionalId: editingAppointment.professionalId || professionals[0]?.id || "",
+                            price: firstSrv ? String(firstSrv.price) : "0",
+                          },
+                        ]);
+                      }}
+                      className="text-[11px] font-semibold text-primary bg-primary/10 hover:bg-primary/20 border border-primary/20 px-2.5 py-1 rounded-md flex items-center gap-1 transition-colors"
+                    >
+                      <Plus size={12} /> Agregar servicio
+                    </button>
+                  </div>
+
+                  {extraServicesToAdd.length === 0 ? (
+                    <p className="text-[11px] text-muted-foreground/80">
+                      ¿La clienta se hizo otro servicio además del principal? Tocá &quot;+ Agregar servicio&quot; para sumarlo a su caja.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {extraServicesToAdd.map((extra) => (
+                        <div key={extra.id} className="p-2.5 rounded-lg bg-background border border-border/70 space-y-2">
+                          <div className="flex items-center gap-2">
+                            <select
+                              value={extra.serviceId}
+                              onChange={e => {
+                                const srv = services.find(s => s.id === e.target.value);
+                                setExtraServicesToAdd(prev =>
+                                  prev.map(item =>
+                                    item.id === extra.id
+                                      ? { ...item, serviceId: e.target.value, price: srv ? String(srv.price) : item.price }
+                                      : item
+                                  )
+                                );
+                              }}
+                              className="flex-1 bg-card border border-border rounded-md px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:border-primary"
+                            >
+                              <option value="">-- Seleccionar servicio --</option>
+                              {services.map(s => (
+                                <option key={s.id} value={s.id}>
+                                  {s.name} (${s.price.toLocaleString("es-AR")})
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => setExtraServicesToAdd(prev => prev.filter(item => item.id !== extra.id))}
+                              className="p-1 text-muted-foreground hover:text-red-400 transition-colors"
+                              title="Quitar servicio adicional"
+                            >
+                              <X size={14} />
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <select
+                              value={extra.professionalId}
+                              onChange={e =>
+                                setExtraServicesToAdd(prev =>
+                                  prev.map(item => item.id === extra.id ? { ...item, professionalId: e.target.value } : item)
+                                )
+                              }
+                              className="bg-card border border-border rounded-md px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:border-primary"
+                            >
+                              <option value="">Profesional...</option>
+                              {professionals.map(p => (
+                                <option key={p.id} value={p.id}>{p.name}</option>
+                              ))}
+                            </select>
+                            <div className="relative flex items-center">
+                              <span className="absolute left-2.5 text-muted-foreground text-xs font-semibold">$</span>
+                              <input
+                                type="number"
+                                value={extra.price}
+                                onChange={e =>
+                                  setExtraServicesToAdd(prev =>
+                                    prev.map(item => item.id === extra.id ? { ...item, price: e.target.value } : item)
+                                  )
+                                }
+                                className="w-full bg-card border border-border rounded-md pl-6 pr-2 py-1.5 text-xs font-semibold text-foreground focus:outline-none focus:border-primary"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 <div>
                   <label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block mb-1.5">
                     Método de Pago
@@ -3017,13 +3467,24 @@ export default function Caja() {
                     className="w-full bg-background border border-border/80 rounded-lg px-3 py-2.5 text-xs text-foreground focus:outline-none focus:border-primary transition-all"
                   >
                     <option value="Efectivo">Efectivo</option>
-                    <option value="Transferencia (Banco de Córdoba)">Transferencia (Banco de Córdoba)</option>
-                    <option value="Transferencia (Naranja X)">Transferencia (Naranja X)</option>
+                    {allWallets.map(w => (
+                      <option key={w} value={`Transferencia (${w})`}>Transferencia ({w})</option>
+                    ))}
                     <option value="Transferencia">Transferencia</option>
                     <option value="Tarjeta de Débito">Tarjeta de Débito</option>
                     <option value="Tarjeta de Crédito">Tarjeta de Crédito</option>
                     <option value="Cuenta Corriente">Cuenta Corriente</option>
                     <option value="Mercado Pago">Mercado Pago</option>
+                    {editingAppointment.paymentMethod &&
+                      editingAppointment.paymentMethod !== "Efectivo" &&
+                      editingAppointment.paymentMethod !== "Transferencia" &&
+                      editingAppointment.paymentMethod !== "Tarjeta de Débito" &&
+                      editingAppointment.paymentMethod !== "Tarjeta de Crédito" &&
+                      editingAppointment.paymentMethod !== "Cuenta Corriente" &&
+                      editingAppointment.paymentMethod !== "Mercado Pago" &&
+                      !allWallets.some(w => `Transferencia (${w})` === editingAppointment.paymentMethod) && (
+                        <option value={editingAppointment.paymentMethod}>{editingAppointment.paymentMethod}</option>
+                      )}
                   </select>
                 </div>
 

@@ -395,6 +395,10 @@ export default function Servicios() {
     } else {
       setServices(prev => prev.map(s => s.id === saved.id ? saved : s));
     }
+    fetchAPI("/api/data/service-products")
+      .then(r => r.json())
+      .then(data => { if (Array.isArray(data)) setServiceProducts(data); })
+      .catch(() => {});
   };
 
   const handleDelete = async (id: string) => {

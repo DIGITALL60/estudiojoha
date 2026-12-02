@@ -1,9 +1,9 @@
 import { useState, useEffect, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
-  TrendingUp, Percent, DollarSign, Award, ArrowUpRight, Search,
+  TrendingUp, Percent, DollarSign, Award, ArrowUpRight, ArrowRight, Search,
   Filter, Sparkles, Package, GraduationCap, Briefcase, RefreshCw,
-  Info, ChevronDown, ChevronUp, Edit3, X, Check, ArrowUpDown
+  Info, ChevronDown, ChevronUp, Edit3, X, Check, ArrowUpDown, Plus, Trash2, Link2
 } from "lucide-react";
 import AdminLayout from "./AdminLayout";
 import { fetchAPI } from "@/lib/api";
@@ -14,7 +14,16 @@ interface ServiceItem {
   category: string;
   price: number;
   duration?: number;
+  cod?: string | null;
+  imageUrl?: string | null;
   recipes?: { productId: string; amount: number }[];
+}
+
+interface ServiceProductLink {
+  id?: string;
+  serviceId: string;
+  productId: string;
+  amount: number;
 }
 
 interface ProductItem {
@@ -42,11 +51,24 @@ interface RankedItem {
   category: string;
   salePrice: number;
   cost: number;
+  costSource: "receta" | "manual" | "estimado";
+  recipes?: { productId: string; amount: number }[];
   profit: number; // salePrice - cost
   marginPercent: number; // (profit / salePrice) * 100
   volume: number; // times sold / booked
   totalRevenue: number;
   totalProfit: number;
+}
+
+function calculateRecipesCost(
+  recipes: { productId: string; amount: number }[],
+  prodMap: Map<string, ProductItem>
+): number {
+  return recipes.reduce((acc, r) => {
+    const prod = prodMap.get(r.productId);
+    const unitPrice = prod?.price || 0;
+    return acc + unitPrice * (Number(r.amount) || 0);
+  }, 0);
 }
 
 const DEFAULT_COURSES = [
@@ -58,6 +80,7 @@ const DEFAULT_COURSES = [
 export default function CostosMargenes() {
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
+  const [serviceProducts, setServiceProducts] = useState<ServiceProductLink[]>([]);
   const [appointments, setAppointments] = useState<AppointmentItem[]>([]);
   const [customCosts, setCustomCosts] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
@@ -70,17 +93,23 @@ export default function CostosMargenes() {
   // Cost edit modal
   const [editingItem, setEditingItem] = useState<RankedItem | null>(null);
   const [tempCost, setTempCost] = useState<number>(0);
+  const [editingRecipes, setEditingRecipes] = useState<{ productId: string; amount: number }[]>([]);
+  const [showRecipeConnector, setShowRecipeConnector] = useState(false);
+  const [useManualCost, setUseManualCost] = useState(false);
+  const [savingCost, setSavingCost] = useState(false);
 
   const loadData = async () => {
     setLoading(true);
     try {
-      const [svcRes, prodRes, appRes] = await Promise.all([
+      const [svcRes, prodRes, spRes, appRes] = await Promise.all([
         fetchAPI("/api/data/services").then(r => r.json()).catch(() => []),
         fetchAPI("/api/data/products").then(r => r.json()).catch(() => []),
+        fetchAPI("/api/data/service-products").then(r => r.json()).catch(() => []),
         fetchAPI("/api/data/appointments").then(r => r.json()).catch(() => []),
       ]);
       setServices(Array.isArray(svcRes) ? svcRes : []);
       setProducts(Array.isArray(prodRes) ? prodRes : []);
+      setServiceProducts(Array.isArray(spRes) ? spRes : []);
       setAppointments(Array.isArray(appRes) ? appRes.filter((a: any) => a.status === "completado") : []);
 
       // Load saved custom costs from localStorage if any
@@ -99,30 +128,34 @@ export default function CostosMargenes() {
     loadData();
   }, []);
 
+  const prodMap = useMemo(() => {
+    const map = new Map<string, ProductItem>();
+    products.forEach(p => map.set(p.id, p));
+    return map;
+  }, [products]);
+
   // Compute ranking items
   const items: RankedItem[] = useMemo(() => {
     const list: RankedItem[] = [];
 
-    // Map product prices for recipe calculation
-    const prodMap = new Map<string, ProductItem>();
-    products.forEach(p => prodMap.set(p.id, p));
-
     // 1. Process Services
     services.forEach(s => {
       const vol = appointments.filter(a => a.serviceId === s.id || a.serviceName === s.name).length;
-      
-      // Calculate supply cost from recipe or estimate (default ~15% if no recipe)
+      const linkedRecipes = serviceProducts
+        .filter(sp => sp.serviceId === s.id)
+        .map(sp => ({ productId: sp.productId, amount: sp.amount }));
+      const effectiveRecipes = linkedRecipes.length > 0 ? linkedRecipes : (s.recipes || []);
+
+      // Calculate supply cost from custom override, linked recipe, or 18% estimate
       let cost = customCosts[s.id];
+      let costSource: RankedItem["costSource"] = "manual";
       if (cost === undefined) {
-        if (s.recipes && s.recipes.length > 0) {
-          cost = s.recipes.reduce((acc, r) => {
-            const prod = prodMap.get(r.productId);
-            const unitPrice = prod?.price || 0;
-            return acc + (unitPrice * (r.amount || 1));
-          }, 0);
+        if (effectiveRecipes.length > 0) {
+          cost = calculateRecipesCost(effectiveRecipes, prodMap);
+          costSource = "receta";
         } else {
-          // Conservative estimation for salon services (~18% of ticket in supplies)
           cost = Math.round(s.price * 0.18);
+          costSource = "estimado";
         }
       }
 
@@ -138,6 +171,8 @@ export default function CostosMargenes() {
         category: s.category || "General",
         salePrice: s.price,
         cost,
+        costSource,
+        recipes: effectiveRecipes,
         profit,
         marginPercent,
         volume: vol,
@@ -151,9 +186,11 @@ export default function CostosMargenes() {
       .filter(p => p.category === "Shop" || p.category.toLowerCase().includes("shop") || p.category.toLowerCase().includes("venta"))
       .forEach(p => {
         let cost = customCosts[p.id];
+        let costSource: RankedItem["costSource"] = "manual";
         if (cost === undefined) {
           // Retail shop products usually have ~50% cost of purchase if not specified
           cost = p.cost !== undefined ? p.cost : Math.round(p.price * 0.50);
+          costSource = p.cost !== undefined ? "receta" : "estimado";
         }
 
         const vol = Math.max(1, Math.round(p.stock > 0 ? 5 : 2)); // Estimate or tracked sales
@@ -169,6 +206,7 @@ export default function CostosMargenes() {
           category: "Venta Shop",
           salePrice: p.price,
           cost,
+          costSource,
           profit,
           marginPercent,
           volume: vol,
@@ -179,7 +217,8 @@ export default function CostosMargenes() {
 
     // 3. Process Courses
     DEFAULT_COURSES.forEach(c => {
-      let cost = customCosts[c.id] !== undefined ? customCosts[c.id] : c.cost;
+      const hasCustom = customCosts[c.id] !== undefined;
+      const cost = hasCustom ? customCosts[c.id] : c.cost;
       const profit = Math.max(0, c.price - cost);
       const marginPercent = c.price > 0 ? (profit / c.price) * 100 : 0;
       const totalRevenue = c.volume * c.price;
@@ -192,6 +231,7 @@ export default function CostosMargenes() {
         category: c.category,
         salePrice: c.price,
         cost,
+        costSource: hasCustom ? "manual" : "estimado",
         profit,
         marginPercent,
         volume: c.volume,
@@ -201,7 +241,7 @@ export default function CostosMargenes() {
     });
 
     return list;
-  }, [services, products, appointments, customCosts]);
+  }, [services, products, serviceProducts, appointments, customCosts, prodMap]);
 
   // Filter & sort
   const filteredItems = useMemo(() => {
@@ -248,8 +288,100 @@ export default function CostosMargenes() {
     return Math.round(total / items.length);
   }, [items]);
 
-  const handleSaveCost = () => {
+  const openEditCostModal = (item: RankedItem, expandRecipes = false) => {
+    const initialRecipes = item.recipes ? item.recipes.map(r => ({ ...r })) : [];
+    setEditingItem(item);
+    setTempCost(item.cost);
+    setUseManualCost(item.costSource === "manual" && !expandRecipes);
+    if (expandRecipes && initialRecipes.length === 0 && products.length > 0) {
+      const firstInsumo = products.find(p => p.category === "Insumos") || products[0];
+      const seeded = [{ productId: firstInsumo.id, amount: 1 }];
+      setEditingRecipes(seeded);
+      setTempCost(calculateRecipesCost(seeded, prodMap));
+      setShowRecipeConnector(true);
+      setUseManualCost(false);
+    } else {
+      setEditingRecipes(initialRecipes);
+      setShowRecipeConnector(expandRecipes || initialRecipes.length > 0);
+    }
+  };
+
+  const addEditingRecipeRow = () => {
+    if (products.length === 0) return;
+    const defaultProd = products.find(p => p.category === "Insumos") || products[0];
+    const next = [...editingRecipes, { productId: defaultProd.id, amount: 1 }];
+    setEditingRecipes(next);
+    setShowRecipeConnector(true);
+    setUseManualCost(false);
+    setTempCost(calculateRecipesCost(next, prodMap));
+  };
+
+  const updateEditingRecipeRow = (idx: number, field: "productId" | "amount", value: string | number) => {
+    const next = editingRecipes.map((r, i) => (i === idx ? { ...r, [field]: value } : r));
+    setEditingRecipes(next);
+    setUseManualCost(false);
+    setTempCost(calculateRecipesCost(next, prodMap));
+  };
+
+  const removeEditingRecipeRow = (idx: number) => {
+    const next = editingRecipes.filter((_, i) => i !== idx);
+    setEditingRecipes(next);
+    if (next.length > 0) {
+      setUseManualCost(false);
+      setTempCost(calculateRecipesCost(next, prodMap));
+    } else if (editingItem?.type === "Servicio") {
+      setUseManualCost(false);
+      setTempCost(0);
+    }
+  };
+
+  const handleSaveCost = async () => {
     if (!editingItem) return;
+
+    // If it's a Service and recipes were connected/edited (not overridden manually), persist to service_products in DB
+    if (editingItem.type === "Servicio" && showRecipeConnector && !useManualCost) {
+      const svc = services.find(s => s.id === editingItem.id);
+      if (svc) {
+        setSavingCost(true);
+        try {
+          const validRecipes = editingRecipes.filter(r => r.productId && Number(r.amount) > 0);
+          const res = await fetchAPI(`/api/data/services/${svc.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: svc.name,
+              category: svc.category,
+              duration: svc.duration ?? 60,
+              price: svc.price,
+              cod: svc.cod ?? null,
+              imageUrl: svc.imageUrl ?? null,
+              recipes: validRecipes,
+            }),
+          });
+          if (!res.ok) throw new Error("Failed to sync service recipes");
+
+          setServiceProducts(prev => [
+            ...prev.filter(sp => sp.serviceId !== svc.id),
+            ...validRecipes.map(r => ({ serviceId: svc.id, productId: r.productId, amount: Number(r.amount) })),
+          ]);
+
+          if (customCosts[svc.id] !== undefined) {
+            const nextCustom = { ...customCosts };
+            delete nextCustom[svc.id];
+            setCustomCosts(nextCustom);
+            localStorage.setItem("estudiojoha_custom_costs", JSON.stringify(nextCustom));
+          }
+          setEditingItem(null);
+          return;
+        } catch {
+          alert("Error al conectar los insumos al servicio. Verificá la conexión.");
+          return;
+        } finally {
+          setSavingCost(false);
+        }
+      }
+    }
+
     const updated = { ...customCosts, [editingItem.id]: tempCost };
     setCustomCosts(updated);
     localStorage.setItem("estudiojoha_custom_costs", JSON.stringify(updated));
@@ -545,20 +677,47 @@ export default function CostosMargenes() {
 
                       {/* Cost */}
                       <td className="px-4 py-3.5 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <span className="text-xs text-muted-foreground">
-                            ${item.cost.toLocaleString("es-AR")}
-                          </span>
-                          <button
-                            onClick={() => {
-                              setEditingItem(item);
-                              setTempCost(item.cost);
-                            }}
-                            title="Ajustar o simular costo de insumos"
-                            className="opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-foreground"
-                          >
-                            <Edit3 size={11} />
-                          </button>
+                        <div className="inline-flex flex-col items-end gap-0.5">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="text-xs text-muted-foreground font-medium">
+                              ${item.cost.toLocaleString("es-AR")}
+                            </span>
+                            {item.type === "Servicio" && (
+                              <button
+                                type="button"
+                                onClick={() => openEditCostModal(item, true)}
+                                title="Conectar insumos del stock al servicio"
+                                className="w-5 h-5 inline-flex items-center justify-center rounded bg-primary/10 text-primary hover:bg-primary hover:text-primary-foreground transition-colors"
+                              >
+                                <Plus size={11} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => openEditCostModal(item, false)}
+                              title="Ajustar o simular costo de insumos"
+                              className="text-muted-foreground hover:text-foreground transition-colors"
+                            >
+                              <Edit3 size={11} />
+                            </button>
+                          </div>
+                          {item.type === "Servicio" && (
+                            <span
+                              className={`text-[9px] font-semibold ${
+                                item.costSource === "receta"
+                                  ? "text-emerald-500"
+                                  : item.costSource === "manual"
+                                  ? "text-amber-500"
+                                  : "text-muted-foreground/70"
+                              }`}
+                            >
+                              {item.costSource === "receta"
+                                ? `Conectado (${item.recipes?.length || 0} insumo${(item.recipes?.length || 0) === 1 ? "" : "s"})`
+                                : item.costSource === "manual"
+                                ? "Costo manual"
+                                : "Est. 18%"}
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -594,16 +753,26 @@ export default function CostosMargenes() {
 
                       {/* Actions */}
                       <td className="px-3 py-3.5 text-right">
-                        <button
-                          onClick={() => {
-                            setEditingItem(item);
-                            setTempCost(item.cost);
-                          }}
-                          className="w-7 h-7 inline-flex items-center justify-center rounded text-muted-foreground hover:text-primary hover:bg-primary/10 transition-colors"
-                          title="Simular / Ajustar costo"
-                        >
-                          <Edit3 size={12} />
-                        </button>
+                        <div className="inline-flex items-center gap-1">
+                          {item.type === "Servicio" && (
+                            <button
+                              type="button"
+                              onClick={() => openEditCostModal(item, true)}
+                              className="w-7 h-7 inline-flex items-center justify-center rounded text-primary bg-primary/10 hover:bg-primary hover:text-primary-foreground transition-colors"
+                              title="Conectar insumos al servicio"
+                            >
+                              <Plus size={12} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openEditCostModal(item, false)}
+                            className="w-7 h-7 inline-flex items-center justify-center rounded text-muted-foreground hover:text-primary hover:bg-primary/10 transition-colors"
+                            title="Simular / Ajustar costo"
+                          >
+                            <Edit3 size={12} />
+                          </button>
+                        </div>
                       </td>
                     </motion.tr>
                   );
@@ -634,9 +803,9 @@ export default function CostosMargenes() {
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-card border border-border rounded-lg shadow-2xl max-w-sm w-full overflow-hidden"
+              className="bg-card border border-border rounded-lg shadow-2xl max-w-md w-full max-h-[90vh] flex flex-col overflow-hidden"
             >
-              <div className="flex items-center justify-between px-4 py-3 border-b border-border bg-muted/20">
+              <div className="flex items-center justify-between px-4 py-3 border-b border-border bg-muted/20 shrink-0">
                 <div className="flex items-center gap-2">
                   <Percent size={15} className="text-primary" />
                   <h3 className="font-semibold text-sm text-foreground">Ajustar Costo Directo</h3>
@@ -646,27 +815,162 @@ export default function CostosMargenes() {
                 </button>
               </div>
 
-              <div className="p-4 space-y-4">
+              <div className="p-4 space-y-4 overflow-y-auto flex-1">
                 <div>
-                  <span className="text-xs font-semibold text-foreground block">{editingItem.name}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-foreground block">{editingItem.name}</span>
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-primary/10 text-primary">
+                      {editingItem.type}
+                    </span>
+                  </div>
                   <span className="text-[11px] text-muted-foreground">
                     Precio actual al público: <strong>${editingItem.salePrice.toLocaleString("es-AR")}</strong>
                   </span>
                 </div>
 
                 <div>
-                  <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block mb-1">
-                    Costo de Insumos / Compra ($)
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
-                    value={tempCost}
-                    onChange={e => setTempCost(Number(e.target.value) || 0)}
-                    className="w-full bg-background border border-border rounded-sm px-3 py-2 text-sm text-foreground font-semibold focus:border-primary focus:outline-none"
-                  />
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                      Costo de Insumos / Compra ($)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!showRecipeConnector) {
+                          setShowRecipeConnector(true);
+                          if (editingRecipes.length === 0) addEditingRecipeRow();
+                        } else {
+                          addEditingRecipeRow();
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 text-[10px] font-bold text-primary bg-primary/10 hover:bg-primary/20 border border-primary/25 px-2 py-0.5 rounded transition-colors"
+                      title={editingItem.type === "Servicio" ? "Conectar insumos del stock al servicio" : "Sumar insumos del stock"}
+                    >
+                      <ArrowRight size={10} />
+                      <Plus size={11} />
+                      <span>{editingItem.type === "Servicio" ? "Conectar insumo al servicio" : "Sumar insumo"}</span>
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={tempCost}
+                      onChange={e => {
+                        setTempCost(Number(e.target.value) || 0);
+                        setUseManualCost(true);
+                      }}
+                      className="flex-1 bg-background border border-border rounded-sm px-3 py-2 text-sm text-foreground font-semibold focus:border-primary focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={addEditingRecipeRow}
+                      className="h-9 px-3 rounded-sm bg-primary/15 hover:bg-primary text-primary hover:text-primary-foreground border border-primary/30 flex items-center gap-1 text-xs font-bold transition-colors shrink-0"
+                      title="Agregar insumo del stock"
+                    >
+                      <Plus size={14} />
+                    </button>
+                  </div>
                 </div>
+
+                {/* Connected supplies / recipe selector */}
+                {showRecipeConnector && (
+                  <div className="bg-muted/20 border border-border/70 rounded-lg p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <Link2 size={13} className="text-primary" />
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-foreground">
+                          {editingItem.type === "Servicio"
+                            ? "Insumos conectados al servicio"
+                            : "Insumos del stock para calcular costo"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={addEditingRecipeRow}
+                        className="text-[11px] flex items-center gap-1 text-primary hover:text-primary/80 font-semibold px-2 py-0.5 rounded bg-primary/10 transition-colors"
+                      >
+                        <Plus size={11} /> Añadir insumo
+                      </button>
+                    </div>
+
+                    {editingItem.type === "Servicio" && (
+                      <p className="text-[10px] text-emerald-500 font-medium">
+                        Se sincroniza directo con el servicio y su descuento automático de stock.
+                      </p>
+                    )}
+
+                    {editingRecipes.length === 0 ? (
+                      <p className="text-[11px] text-muted-foreground italic py-1">
+                        Sin insumos conectados. Tocá &quot;+ Añadir insumo&quot; para vincular productos del stock.
+                      </p>
+                    ) : (
+                      <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
+                        {editingRecipes.map((r, idx) => {
+                          const prod = prodMap.get(r.productId);
+                          const unitPrice = prod?.price || 0;
+                          const subtotal = unitPrice * (Number(r.amount) || 0);
+                          return (
+                            <div key={idx} className="flex items-center gap-2 p-2 rounded-md bg-background border border-border/60">
+                              <div className="flex-1 min-w-0">
+                                <select
+                                  value={r.productId}
+                                  onChange={e => updateEditingRecipeRow(idx, "productId", e.target.value)}
+                                  className="w-full bg-transparent border-0 text-xs text-foreground focus:outline-none"
+                                >
+                                  <option value="">-- Seleccioná producto --</option>
+                                  {products.map(p => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name} ({p.unit}) {p.price ? `- $${p.price.toLocaleString("es-AR")}` : ""}
+                                    </option>
+                                  ))}
+                                </select>
+                                {prod && (
+                                  <p className="text-[10px] text-muted-foreground px-1">
+                                    Unit: ${unitPrice.toLocaleString("es-AR")} · Subtotal: <strong className="text-foreground">${subtotal.toLocaleString("es-AR")}</strong>
+                                  </p>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <span className="text-[10px] text-muted-foreground">Cant:</span>
+                                <input
+                                  type="number"
+                                  min="0.01"
+                                  step="any"
+                                  value={r.amount}
+                                  onChange={e => updateEditingRecipeRow(idx, "amount", Number(e.target.value))}
+                                  className="w-14 bg-card border border-border rounded px-1.5 py-1 text-xs text-center font-medium focus:outline-none focus:border-primary"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => removeEditingRecipeRow(idx)}
+                                  className="text-red-400 hover:text-red-500 p-1 rounded hover:bg-red-500/10 transition-colors"
+                                  title="Quitar insumo"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {editingRecipes.length > 0 && useManualCost && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUseManualCost(false);
+                          setTempCost(calculateRecipesCost(editingRecipes, prodMap));
+                        }}
+                        className="text-[11px] text-primary hover:underline font-semibold"
+                      >
+                        Usar suma de insumos (${calculateRecipesCost(editingRecipes, prodMap).toLocaleString("es-AR")})
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {/* Live simulation */}
                 <div className="bg-muted/30 border border-border/40 rounded p-3 text-xs space-y-1">
@@ -697,11 +1001,12 @@ export default function CostosMargenes() {
                   </button>
                   <button
                     type="button"
+                    disabled={savingCost}
                     onClick={handleSaveCost}
-                    className="px-3 py-1.5 rounded-sm bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 flex items-center gap-1.5"
+                    className="px-3 py-1.5 rounded-sm bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 flex items-center gap-1.5"
                   >
                     <Check size={12} />
-                    Guardar y Recalcular
+                    {savingCost ? "Guardando..." : "Guardar y Recalcular"}
                   </button>
                 </div>
               </div>

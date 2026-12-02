@@ -889,6 +889,30 @@ router.patch("/appointments/:id", requireAuth, async (req, res) => {
       }
     }
 
+    // If appointment remains completed and its service changed, adjust recipe stock
+    if (
+      current.status === "completado" &&
+      (status === undefined || status === "completado") &&
+      serviceId &&
+      serviceId !== current.serviceId
+    ) {
+      const oldRecipes = await db.select().from(service_products).where(eq(service_products.serviceId, current.serviceId));
+      for (const recipe of oldRecipes) {
+        const [product] = await db.select().from(products).where(eq(products.id, recipe.productId));
+        if (product) {
+          await db.update(products).set({ stock: product.stock + recipe.amount }).where(eq(products.id, product.id));
+        }
+      }
+
+      const newRecipes = await db.select().from(service_products).where(eq(service_products.serviceId, serviceId));
+      for (const recipe of newRecipes) {
+        const [product] = await db.select().from(products).where(eq(products.id, recipe.productId));
+        if (product) {
+          await db.update(products).set({ stock: product.stock - recipe.amount }).where(eq(products.id, product.id));
+        }
+      }
+    }
+
     const isRescheduled = 
       (date !== undefined && date !== current.date) || 
       (time !== undefined && time !== current.time) || 
