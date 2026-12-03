@@ -55,6 +55,8 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
 
   const [availableTimes, setAvailableTimes] = useState<string[]>([]);
   const [loadingTimes, setLoadingTimes] = useState(false);
+  const [availabilityByProf, setAvailabilityByProf] = useState<Record<string, Record<string, string[]>>>({});
+  const [loadingDays, setLoadingDays] = useState(false);
   const [loading, setLoading] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const [serviceWarning, setServiceWarning] = useState("");
@@ -158,25 +160,209 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
   }, [initialized, dataLoading, initialServiceId, services, professionalsByServiceId, hasLoadedProfessionals]);
 
   useEffect(() => {
-    if (selectedProfessional) {
-      fetchAPI("/api/data/schedules")
-        .then(r => (r.ok ? r.json() : []))
-        .then(data => setProfessionalSchedules(Array.isArray(data) ? data.filter((s: any) => s.professionalId === selectedProfessional.id) : []))
-        .catch(console.error);
-      fetchAPI("/api/data/blocked-dates")
-        .then(r => (r.ok ? r.json() : []))
-        .then((data: any[]) => setBlockedDates(Array.isArray(data) ? data.filter(b => b.professionalId === selectedProfessional.id).map(b => b.date) : []))
-        .catch(console.error);
-    } else {
-      setProfessionalSchedules([]);
-      setBlockedDates([]);
-    }
+    setProfessionalSchedules([]);
+    setBlockedDates([]);
+    if (!selectedProfessional) return;
+
+    let cancelled = false;
+    const profId = selectedProfessional.id;
+
+    fetchAPI("/api/data/schedules")
+      .then(r => (r.ok ? r.json() : []))
+      .then(data => {
+        if (!cancelled) {
+          setProfessionalSchedules(Array.isArray(data) ? data.filter((s: any) => s.professionalId === profId) : []);
+        }
+      })
+      .catch(console.error);
+
+    fetchAPI("/api/data/blocked-dates")
+      .then(r => (r.ok ? r.json() : []))
+      .then((data: any[]) => {
+        if (!cancelled) {
+          setBlockedDates(Array.isArray(data) ? data.filter(b => b.professionalId === profId).map(b => b.date) : []);
+        }
+      })
+      .catch(console.error);
+
+    return () => {
+      cancelled = true;
+    };
   }, [selectedProfessional]);
 
 
+  const categories = useMemo(() => [...new Set(services.map(s => s.category))], [services]);
+
+  const filteredProfessionals = useMemo(() => {
+    if (selectedServices.length === 0) return activeProfessionals;
+    return activeProfessionals.filter(p =>
+      selectedServices.every(selSvc => canProfessionalPerformService(p, selSvc))
+    );
+  }, [activeProfessionals, selectedServices, canProfessionalPerformService]);
+
+  const servicesWithoutProf = useMemo(() => {
+    if (!hasLoadedProfessionals) return [];
+    return selectedServices.filter(s => (professionalsByServiceId.get(s.id)?.length ?? 0) === 0);
+  }, [hasLoadedProfessionals, selectedServices, professionalsByServiceId]);
+
+  const formatISO = (d: Date) => {
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd}`;
+  };
+
+  const DAYS_SHORT = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
+
+  const next21Days = useMemo(() => {
+    const days: Date[] = [];
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    for (let i = 0; i < 21; i++) {
+      const d = new Date(today);
+      d.setDate(d.getDate() + i);
+      days.push(d);
+    }
+    return days;
+  }, []);
+
+  const next21DateStrings = useMemo(() => next21Days.map(formatISO).join(","), [next21Days]);
+
+  const formatShortDate = (dateISO: string) => {
+    const [y, m, d] = dateISO.split("-").map(Number);
+    const dt = new Date(y, m - 1, d);
+    return `${DAYS_SHORT[dt.getDay()]} ${d} ${dt.toLocaleString("es", { month: "short" })}`;
+  };
+
+  const totalSelectedDuration = useMemo(
+    () => selectedServices.reduce((acc, s) => acc + (Number(s.duration) || 0), 0),
+    [selectedServices]
+  );
+
+  const allowedDaysOfWeek = useMemo(
+    () => Array.from(new Set(professionalSchedules.map(s => s.dayOfWeek))),
+    [professionalSchedules]
+  );
+  const blockedDatesSet = useMemo(() => new Set(blockedDates), [blockedDates]);
+
+  const availableDays = useMemo(() => {
+    return next21Days.filter(d => {
+      const dateISO = formatISO(d);
+      const isAllowed = allowedDaysOfWeek.length === 0 || allowedDaysOfWeek.includes(d.getDay());
+      const isBlocked = blockedDatesSet.has(dateISO);
+      return isAllowed && !isBlocked;
+    });
+  }, [next21Days, allowedDaysOfWeek, blockedDatesSet]);
+
+  const profIdsKey = useMemo(
+    () => filteredProfessionals.map(p => p.id).join(","),
+    [filteredProfessionals]
+  );
+
+  useEffect(() => {
+    if (selectedServices.length === 0 || !profIdsKey) {
+      setAvailabilityByProf({});
+      setLoadingDays(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingDays(true);
+    fetchAPI(
+      `/api/bookings/availability-days?professionalIds=${encodeURIComponent(profIdsKey)}&serviceDuration=${totalSelectedDuration}&dates=${encodeURIComponent(next21DateStrings)}`
+    )
+      .then(async r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (cancelled) return;
+        setAvailabilityByProf(data?.daysByProfessional && typeof data.daysByProfessional === "object" ? data.daysByProfessional : {});
+      })
+      .catch(() => {
+        if (!cancelled) setAvailabilityByProf({});
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDays(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedServices.length, profIdsKey, totalSelectedDuration, next21DateStrings]);
+
+  const earliestSlotByProfId = useMemo(() => {
+    const map = new Map<string, { date: string; time: string }>();
+    for (const p of filteredProfessionals) {
+      const profDays = availabilityByProf[p.id];
+      if (!profDays) continue;
+      const datesSorted = Object.keys(profDays).sort();
+      for (const d of datesSorted) {
+        const times = profDays[d];
+        if (Array.isArray(times) && times.length > 0) {
+          map.set(p.id, { date: d, time: times[0] });
+          break;
+        }
+      }
+    }
+    return map;
+  }, [filteredProfessionals, availabilityByProf]);
+
+  const nearestSlots = useMemo(() => {
+    if (selectedServices.length === 0 || filteredProfessionals.length === 0) return [];
+    const allSlots: { prof: Professional; date: string; time: string }[] = [];
+    for (const prof of filteredProfessionals) {
+      const profDays = availabilityByProf[prof.id];
+      if (!profDays) continue;
+      for (const [date, times] of Object.entries(profDays)) {
+        if (!Array.isArray(times)) continue;
+        for (const time of times) {
+          allSlots.push({ prof, date, time });
+        }
+      }
+    }
+    allSlots.sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+
+    const picked: { prof: Professional; date: string; time: string }[] = [];
+    const seen = new Set<string>();
+
+    // Ensure each eligible professional's earliest opening is represented first
+    const perProfEarliest = filteredProfessionals
+      .map(p => {
+        const slot = earliestSlotByProfId.get(p.id);
+        return slot ? { prof: p, date: slot.date, time: slot.time } : null;
+      })
+      .filter((x): x is { prof: Professional; date: string; time: string } => x !== null)
+      .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+
+    for (const s of perProfEarliest) {
+      if (picked.length >= 4) break;
+      const key = `${s.prof.id}-${s.date}-${s.time}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        picked.push(s);
+      }
+    }
+
+    for (const s of allSlots) {
+      if (picked.length >= 4) break;
+      const key = `${s.prof.id}-${s.date}-${s.time}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        picked.push(s);
+      }
+    }
+
+    return picked.sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+  }, [selectedServices.length, filteredProfessionals, availabilityByProf, earliestSlotByProfId]);
+
   useEffect(() => {
     if (selectedDate && selectedProfessional && selectedServices.length > 0) {
-      setLoadingTimes(true);
+      const seededTimes = availabilityByProf[selectedProfessional.id]?.[selectedDate];
+      if (Array.isArray(seededTimes)) {
+        setAvailableTimes(seededTimes);
+        setLoadingTimes(false);
+      } else {
+        setLoadingTimes(true);
+      }
+
       const totalDuration = selectedServices.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
       fetchAPI(`/api/bookings/availability?date=${selectedDate}&professionalId=${selectedProfessional.id}&serviceDuration=${totalDuration}`)
         .then(async r => {
@@ -203,29 +389,27 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
           });
 
           setAvailableTimes(filtered);
-          setSelectedTime("");
+          setSelectedTime(prev => (prev && filtered.includes(prev) ? prev : ""));
         })
         .catch(err => {
           console.error(err);
-          setAvailableTimes([]);
+          if (!Array.isArray(seededTimes)) {
+            setAvailableTimes([]);
+          }
         })
         .finally(() => setLoadingTimes(false));
     }
-  }, [selectedDate, selectedProfessional, selectedServices]);
+  }, [selectedDate, selectedProfessional, selectedServices, availabilityByProf]);
 
-  const categories = useMemo(() => [...new Set(services.map(s => s.category))], [services]);
-
-  const filteredProfessionals = useMemo(() => {
-    if (selectedServices.length === 0) return activeProfessionals;
-    return activeProfessionals.filter(p =>
-      selectedServices.every(selSvc => canProfessionalPerformService(p, selSvc))
-    );
-  }, [activeProfessionals, selectedServices, canProfessionalPerformService]);
-
-  const servicesWithoutProf = useMemo(() => {
-    if (!hasLoadedProfessionals) return [];
-    return selectedServices.filter(s => (professionalsByServiceId.get(s.id)?.length ?? 0) === 0);
-  }, [hasLoadedProfessionals, selectedServices, professionalsByServiceId]);
+  useEffect(() => {
+    if (!selectedProfessional || selectedDate) return;
+    const profDays = availabilityByProf[selectedProfessional.id];
+    if (!profDays) return;
+    const firstAvailable = next21Days.find(d => (profDays[formatISO(d)]?.length ?? 0) > 0);
+    if (firstAvailable) {
+      setSelectedDate(formatISO(firstAvailable));
+    }
+  }, [selectedProfessional, selectedDate, availabilityByProf, next21Days]);
 
   useEffect(() => {
     if (filteredProfessionals.length === 1) {
@@ -435,31 +619,6 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
     }
   };
 
-  const formatISO = (d: Date) => {
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
-    return `${yyyy}-${mm}-${dd}`;
-  };
-
-  const DAYS_SHORT = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
-
-  const generateNext21Days = () => {
-    const days = [];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    for (let i = 0; i < 21; i++) {
-      const d = new Date(today);
-      d.setDate(d.getDate() + i);
-      days.push(d);
-    }
-    return days;
-  };
-
-  const allowedDaysOfWeek = Array.from(new Set(professionalSchedules.map(s => s.dayOfWeek)));
-  const blockedDatesSet = new Set(blockedDates);
-
-
   const settings = publicInfo?.settings;
   const businessName = settings?.business_name || "Estudio Joha Molinero";
   const address = settings?.business_address || "Río Segundo, Córdoba";
@@ -468,15 +627,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
   const mapLink = mapsUrl(address);
 
   const originalPrice = selectedServices.reduce((acc, s) => acc + s.price, 0);
-  const totalSelectedDuration = selectedServices.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
   const finalPrice = computeFinalPrice(originalPrice);
-
-  const availableDays = generateNext21Days().filter(d => {
-    const dateISO = formatISO(d);
-    const isAllowed = allowedDaysOfWeek.length === 0 || allowedDaysOfWeek.includes(d.getDay());
-    const isBlocked = blockedDatesSet.has(dateISO);
-    return isAllowed && !isBlocked;
-  });
 
   return (
     <motion.div
@@ -931,15 +1082,18 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                   ) : (
                     filteredProfessionals.map(p => {
                       const isSelected = selectedProfessional?.id === p.id;
+                      const earliest = earliestSlotByProfId.get(p.id);
+                      const hasProfAvailabilityData = Boolean(availabilityByProf[p.id]);
                       return (
                         <button
                           key={p.id}
+                          type="button"
                           onClick={() => {
                             setSelectedProfessional(p);
                             setSelectedDate("");
                             setSelectedTime("");
                           }}
-                          className={`flex flex-col items-center min-w-[72px] gap-2 transition-all ${isSelected ? "opacity-100 scale-105" : "opacity-70 hover:opacity-100"}`}
+                          className={`flex flex-col items-center min-w-[84px] gap-1.5 transition-all ${isSelected ? "opacity-100 scale-105" : "opacity-75 hover:opacity-100"}`}
                         >
                           <div
                             className={`w-16 h-16 rounded-full flex items-center justify-center font-bold text-lg overflow-hidden ${isSelected ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""}`}
@@ -952,11 +1106,89 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                             )}
                           </div>
                           <span className={`text-xs font-medium text-center ${isSelected ? "text-primary" : "text-foreground"}`}>{p.name}</span>
+                          {hasProfAvailabilityData && (
+                            <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full whitespace-nowrap ${
+                              earliest
+                                ? "bg-primary/10 text-primary"
+                                : "bg-muted text-muted-foreground"
+                            }`}>
+                              {earliest ? `${formatShortDate(earliest.date)} · ${earliest.time}` : "Sin turnos"}
+                            </span>
+                          )}
                         </button>
                       );
                     })
                   )}
                 </div>
+
+                {selectedServices.length > 0 && filteredProfessionals.length > 0 && (loadingDays || nearestSlots.length > 0 || Object.keys(availabilityByProf).length > 0) && (
+                  <div className="rounded-2xl border border-primary/25 bg-primary/5 p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-primary flex items-center gap-1.5">
+                        <Sparkles size={12} />
+                        {selectedServices.length > 1 ? "Próximos turnos seguidos más cercanos" : "Turnos más cercanos disponibles"}
+                      </span>
+                      {selectedServices.length > 1 && totalSelectedDuration > 0 && (
+                        <span className="text-[10px] text-muted-foreground font-medium">
+                          {totalSelectedDuration} min de corrido
+                        </span>
+                      )}
+                    </div>
+                    {loadingDays && nearestSlots.length === 0 ? (
+                      <p className="text-xs text-muted-foreground animate-pulse py-1">Buscando los turnos más cercanos...</p>
+                    ) : nearestSlots.length === 0 ? (
+                      <p className="text-xs text-muted-foreground py-1">
+                        {selectedServices.length > 1 && totalSelectedDuration > 0
+                          ? `No hay un bloque continuo de ${totalSelectedDuration} min en los próximos 21 días. Probá reservando los servicios por separado.`
+                          : "No hay turnos disponibles en los próximos 21 días para estos servicios."}
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {nearestSlots.map(slot => {
+                          const endTime = addMinutes(slot.time, totalSelectedDuration || 30);
+                          const isCurrent =
+                            selectedProfessional?.id === slot.prof.id &&
+                            selectedDate === slot.date &&
+                            selectedTime === slot.time;
+                          return (
+                            <button
+                              key={`${slot.prof.id}-${slot.date}-${slot.time}`}
+                              type="button"
+                              onClick={() => {
+                                setSelectedProfessional(slot.prof);
+                                setSelectedDate(slot.date);
+                                setSelectedTime(slot.time);
+                                requestAnimationFrame(() => {
+                                  detailsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                                });
+                              }}
+                              className={`p-2.5 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+                                isCurrent
+                                  ? "border-primary bg-primary/15 shadow-sm"
+                                  : "border-border/60 bg-card hover:border-primary/50"
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-foreground truncate">
+                                  {formatShortDate(slot.date)} · {slot.time}
+                                  {selectedServices.length > 1 && totalSelectedDuration > 0 ? ` a ${endTime} hs` : " hs"}
+                                </p>
+                                <p className="text-[11px] text-muted-foreground truncate">
+                                  con <span className="font-medium text-foreground">{slot.prof.name}</span>
+                                </p>
+                              </div>
+                              <span className={`text-[10px] font-bold px-2 py-1 rounded-full shrink-0 ${
+                                isCurrent ? "bg-primary text-primary-foreground" : "bg-primary/10 text-primary"
+                              }`}>
+                                {isCurrent ? "Elegido" : "Elegir"}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className={`space-y-4 transition-opacity duration-300 ${(!selectedServices.length || !selectedProfessional) ? "opacity-30 pointer-events-none" : "opacity-100"}`}>
@@ -980,33 +1212,46 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                     {availableDays.map(d => {
                       const dateISO = formatISO(d);
                       const isSelected = selectedDate === dateISO;
+                      const profDays = selectedProfessional ? availabilityByProf[selectedProfessional.id] : undefined;
+                      const dayTimes = profDays?.[dateISO];
+                      const hasNoTimes = Boolean(profDays) && Array.isArray(dayTimes) && dayTimes.length === 0;
 
                       return (
                         <button
                           key={dateISO}
                           type="button"
+                          disabled={hasNoTimes}
                           onClick={() => {
+                            if (hasNoTimes) return;
                             setSelectedDate(dateISO);
                             requestAnimationFrame(() => {
                               timesSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
                             });
                           }}
-                          className={`flex flex-col items-center justify-center min-w-[64px] h-[72px] rounded-xl border transition-all flex-shrink-0 ${
-                            isSelected ? "bg-primary/10 border-primary text-primary" : "bg-transparent border-border/50 hover:border-primary/50 text-muted-foreground"
+                          className={`flex flex-col items-center justify-center min-w-[68px] h-[74px] rounded-xl border transition-all flex-shrink-0 ${
+                            hasNoTimes
+                              ? "bg-muted/40 border-border/30 text-muted-foreground/50 opacity-55 cursor-not-allowed"
+                              : isSelected
+                              ? "bg-primary/10 border-primary text-primary"
+                              : "bg-transparent border-border/50 hover:border-primary/50 text-muted-foreground"
                           }`}
                         >
                           <span className="text-[10px] font-bold uppercase tracking-wider">{DAYS_SHORT[d.getDay()]}</span>
-                          <span className={`text-xl font-bold my-0.5 ${isSelected ? "text-primary" : "text-foreground"}`}>{d.getDate()}</span>
-                          <span className="text-[10px] uppercase tracking-wider">{d.toLocaleString("es", { month: "short" })}</span>
+                          <span className={`text-xl font-bold my-0.5 ${isSelected ? "text-primary" : hasNoTimes ? "line-through text-muted-foreground/60" : "text-foreground"}`}>
+                            {d.getDate()}
+                          </span>
+                          <span className={`text-[9px] uppercase tracking-wider ${hasNoTimes ? "font-semibold text-muted-foreground/80" : ""}`}>
+                            {hasNoTimes ? "Sin turnos" : d.toLocaleString("es", { month: "short" })}
+                          </span>
                         </button>
                       );
                     })}
                   </div>
                 )}
 
-                <div ref={timesSectionRef}>
+                <div ref={timesSectionRef} className="space-y-3">
                   {selectedDate ? (
-                    <div className="pt-2">
+                    <div className="pt-2 space-y-3">
                       {loadingTimes ? (
                         <p className="text-xs text-muted-foreground animate-pulse text-center py-4">Cargando horarios...</p>
                       ) : availableTimes.length === 0 ? (
@@ -1014,25 +1259,61 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                           No hay horarios disponibles para esta fecha. Probá con otro día arriba.
                         </p>
                       ) : (
-                        <div className="grid grid-cols-3 gap-3">
-                          {availableTimes.map(t => (
-                            <button
-                              key={t}
-                              type="button"
-                              onClick={() => {
-                                setSelectedTime(t);
-                                requestAnimationFrame(() => {
-                                  detailsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-                                });
-                              }}
-                              className={`py-3 rounded-xl text-sm font-medium border transition-all ${
-                                selectedTime === t ? "bg-primary border-primary text-primary-foreground" : "bg-transparent border-border/50 hover:border-primary/50 text-foreground"
-                              }`}
-                            >
-                              {t}
-                            </button>
-                          ))}
-                        </div>
+                        <>
+                          <div className="grid grid-cols-3 gap-3">
+                            {availableTimes.map(t => (
+                              <button
+                                key={t}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedTime(t);
+                                  requestAnimationFrame(() => {
+                                    detailsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                                  });
+                                }}
+                                className={`py-3 rounded-xl text-sm font-medium border transition-all ${
+                                  selectedTime === t ? "bg-primary border-primary text-primary-foreground" : "bg-transparent border-border/50 hover:border-primary/50 text-foreground"
+                                }`}
+                              >
+                                {t}
+                              </button>
+                            ))}
+                          </div>
+
+                          {selectedServices.length > 1 && selectedTime && totalSelectedDuration > 0 && (
+                            <div className="rounded-xl border border-primary/25 bg-primary/5 p-3.5 space-y-2 text-xs">
+                              <div className="flex items-center justify-between font-semibold text-foreground">
+                                <span>Turnos seguidos sin espera</span>
+                                <span className="text-primary">
+                                  {selectedTime} a {addMinutes(selectedTime, totalSelectedDuration)} hs
+                                </span>
+                              </div>
+                              <div className="space-y-1 text-[11px] text-muted-foreground">
+                                {(() => {
+                                  let cursor = selectedTime;
+                                  return selectedServices.map((svc, idx) => {
+                                    const start = cursor;
+                                    const end = addMinutes(cursor, Number(svc.duration) || 0);
+                                    cursor = end;
+                                    return (
+                                      <div key={svc.id} className="flex items-center justify-between">
+                                        <span className="truncate pr-2">
+                                          {idx + 1}. {svc.name}
+                                        </span>
+                                        <span className="font-medium text-foreground shrink-0">
+                                          {start} – {end}
+                                        </span>
+                                      </div>
+                                    );
+                                  });
+                                })()}
+                              </div>
+                              <p className="text-[10px] text-muted-foreground">
+                                Ingresás a un servicio y seguís directo con el siguiente, sin turnos intermedios.
+                              </p>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   ) : (

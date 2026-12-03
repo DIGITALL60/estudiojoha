@@ -1,12 +1,12 @@
 import { Router } from "express";
 import { db, clients, appointments, professionals, services, professional_schedules, vouchers, blocked_dates } from "@workspace/db";
-import { eq, and } from "drizzle-orm";
+import { eq, and, inArray } from "drizzle-orm";
 import { cloudSendText, cloudSendTemplate } from "../lib/whatsapp-cloud.js";
 import { logger } from "../lib/logger.js";
 import { randomUUID } from "crypto";
 import { validate } from "../middlewares/validate.js";
 import { createBookingSchema } from "../schemas/bookings.js";
-import { isTimeSlotAvailable } from "../lib/availability.js";
+import { computeAvailableTimesForDate, getArgNow, isTimeSlotAvailable } from "../lib/availability.js";
 import { getBoolSetting, getSetting } from "../lib/settings.js";
 import { phonesMatch } from "../lib/phone.js";
 
@@ -303,114 +303,116 @@ router.get("/availability", async (req, res) => {
   try {
     const { date, professionalId, serviceDuration } = req.query;
 
-    if (!date || !professionalId || !serviceDuration) {
+    if (!date || !professionalId || serviceDuration === undefined) {
       return res.status(400).json({ error: "Missing required query parameters: date, professionalId, serviceDuration" });
     }
 
     const requestedDate = String(date);
     const duration = Number(serviceDuration);
+    const profId = String(professionalId);
 
-    // Parse date to get day of week (0 = Sunday, 1 = Monday, ..., 6 = Saturday)
     const [yyyy, mm, dd] = requestedDate.split("-").map(Number);
     const dateObj = new Date(Date.UTC(yyyy, mm - 1, dd));
     if (isNaN(dateObj.getTime())) {
       return res.status(400).json({ error: "Invalid date format" });
     }
 
-    const dayOfWeek = dateObj.getUTCDay();
-
-    // Sunday is closed
-    if (dayOfWeek === 0) {
-      return res.json({ availableTimes: [] });
-    }
-
-    // Check if date is blocked for this professional (vacations, holidays)
-    const [blocked] = await db
-      .select()
-      .from(blocked_dates)
-      .where(and(eq(blocked_dates.professionalId, String(professionalId)), eq(blocked_dates.date, requestedDate)))
-      .limit(1);
-    if (blocked) {
-      return res.json({ availableTimes: [] });
-    }
-
-    // 1. Fetch professional schedules for that day
-    const schedules = await db.select().from(professional_schedules).where(
-      eq(professional_schedules.professionalId, String(professionalId))
-    );
-
-    let daySchedules = schedules.filter(s => s.dayOfWeek === dayOfWeek);
-
-    // Fallback to default salon schedule if no schedule rows exist for this professional
-    if (schedules.length === 0) {
-      daySchedules = [{ id: "def", professionalId: String(professionalId), dayOfWeek, startTime: "09:00", endTime: "20:00" }];
-    } else if (daySchedules.length === 0) {
-      return res.json({ availableTimes: [] });
-    }
-
-    // 2. Fetch existing appointments for that professional on that date
-    const existingAppointments = await db
-      .select({
+    const [blockedRows, schedules, existingAppointments] = await Promise.all([
+      db.select({ date: blocked_dates.date }).from(blocked_dates).where(eq(blocked_dates.professionalId, profId)),
+      db.select().from(professional_schedules).where(eq(professional_schedules.professionalId, profId)),
+      db.select({
         date: appointments.date,
         time: appointments.time,
         duration: appointments.duration,
         status: appointments.status,
-      })
-      .from(appointments)
-      .where(eq(appointments.professionalId, String(professionalId)));
+      }).from(appointments).where(eq(appointments.professionalId, profId)),
+    ]);
 
-    const dayAppointments = existingAppointments.filter(a => a.date === requestedDate && a.status !== "cancelado");
-
-    // Helper to parse HH:mm to minutes from midnight
-    const parseTime = (timeStr: string) => {
-      const [h, m] = timeStr.split(":").map(Number);
-      return h * 60 + m;
-    };
-
-    // Helper to format minutes to HH:mm
-    const formatTime = (mins: number) => {
-      const h = Math.floor(mins / 60).toString().padStart(2, "0");
-      const m = (mins % 60).toString().padStart(2, "0");
-      return `${h}:${m}`;
-    };
-
-    const nowArgDate = new Date().toLocaleDateString("en-CA", { timeZone: "America/Argentina/Buenos_Aires" });
-    const nowArgTime = new Date().toLocaleTimeString("en-GB", { timeZone: "America/Argentina/Buenos_Aires", hour: "2-digit", minute: "2-digit" });
-    const [nowH, nowM] = nowArgTime.split(":").map(Number);
-    const nowMinutes = nowH * 60 + nowM;
-
-    let availableBlocks: number[] = [];
-    const INTERVAL = 30; // Check every 30 minutes
-
-    for (const schedule of daySchedules) {
-      const startMins = parseTime(schedule.startTime);
-      const endMins = parseTime(schedule.endTime);
-
-      for (let time = startMins; time + duration <= endMins; time += INTERVAL) {
-        // If requested date is TODAY, filter out past time slots (with 15 min buffer)
-        if (requestedDate === nowArgDate && time <= nowMinutes + 15) {
-          continue;
-        }
-
-        // Check if [time, time + duration] overlaps with any existing appointment
-        const hasOverlap = dayAppointments.some(app => {
-          const appStart = parseTime(app.time);
-          const appEnd = appStart + app.duration;
-          return time < appEnd && (time + duration) > appStart;
-        });
-
-        if (!hasOverlap) {
-          availableBlocks.push(time);
-        }
-      }
-    }
-
-    // Convert minutes back to HH:mm
-    const availableTimes = [...new Set(availableBlocks)].sort((a, b) => a - b).map(formatTime);
+    const { nowArgDate, nowMinutes } = getArgNow();
+    const availableTimes = computeAvailableTimesForDate({
+      date: requestedDate,
+      duration,
+      schedules,
+      blockedDatesSet: new Set(blockedRows.map((b) => b.date)),
+      appointments: existingAppointments,
+      nowArgDate,
+      nowMinutes,
+    });
 
     return res.json({ availableTimes });
   } catch (error) {
     logger.error({ error }, "Error fetching availability");
+    return res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// GET available times across multiple days and professionals (batch)
+router.get("/availability-days", async (req, res) => {
+  try {
+    const { professionalIds, professionalId, serviceDuration, dates } = req.query;
+    const rawProfs = professionalIds ? String(professionalIds) : professionalId ? String(professionalId) : "";
+    const profList = [...new Set(rawProfs.split(",").map((s) => s.trim()).filter(Boolean))].slice(0, 20);
+
+    if (profList.length === 0 || serviceDuration === undefined) {
+      return res.status(400).json({ error: "Missing required query parameters: professionalIds, serviceDuration" });
+    }
+
+    const duration = Number(serviceDuration);
+    const { nowArgDate, nowMinutes } = getArgNow();
+
+    let dateList: string[] = [];
+    if (dates) {
+      dateList = String(dates)
+        .split(",")
+        .map((d) => d.trim())
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+        .slice(0, 31);
+    }
+    if (dateList.length === 0) {
+      const [y, m, d] = nowArgDate.split("-").map(Number);
+      for (let i = 0; i < 21; i++) {
+        const dt = new Date(Date.UTC(y, m - 1, d + i));
+        dateList.push(dt.toISOString().slice(0, 10));
+      }
+    }
+
+    const [allBlocked, allSchedules, allAppointments] = await Promise.all([
+      db.select().from(blocked_dates).where(inArray(blocked_dates.professionalId, profList)),
+      db.select().from(professional_schedules).where(inArray(professional_schedules.professionalId, profList)),
+      db.select({
+        professionalId: appointments.professionalId,
+        date: appointments.date,
+        time: appointments.time,
+        duration: appointments.duration,
+        status: appointments.status,
+      }).from(appointments).where(inArray(appointments.professionalId, profList)),
+    ]);
+
+    const daysByProfessional: Record<string, Record<string, string[]>> = {};
+
+    for (const profId of profList) {
+      const profBlocked = new Set(allBlocked.filter((b) => b.professionalId === profId).map((b) => b.date));
+      const profSchedules = allSchedules.filter((s) => s.professionalId === profId);
+      const profAppointments = allAppointments.filter((a) => a.professionalId === profId);
+
+      const perDate: Record<string, string[]> = {};
+      for (const dateStr of dateList) {
+        perDate[dateStr] = computeAvailableTimesForDate({
+          date: dateStr,
+          duration,
+          schedules: profSchedules,
+          blockedDatesSet: profBlocked,
+          appointments: profAppointments,
+          nowArgDate,
+          nowMinutes,
+        });
+      }
+      daysByProfessional[profId] = perDate;
+    }
+
+    return res.json({ daysByProfessional, dates: dateList });
+  } catch (error) {
+    logger.error({ error }, "Error fetching availability-days");
     return res.status(500).json({ error: "Internal server error" });
   }
 });
