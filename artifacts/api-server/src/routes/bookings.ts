@@ -6,7 +6,7 @@ import { logger } from "../lib/logger.js";
 import { randomUUID } from "crypto";
 import { validate } from "../middlewares/validate.js";
 import { createBookingSchema } from "../schemas/bookings.js";
-import { computeAvailableTimesForDate, getArgNow, isTimeSlotAvailable } from "../lib/availability.js";
+import { computeAvailableTimesForDate, findComboChainsForDate, getArgNow, isTimeSlotAvailable } from "../lib/availability.js";
 import { getBoolSetting, getSetting } from "../lib/settings.js";
 import { phonesMatch } from "../lib/phone.js";
 
@@ -16,7 +16,10 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
   try {
     const { client, appointment } = req.body;
 
-    const serviceIds = appointment.serviceIds || appointment.services || (appointment.serviceId ? [appointment.serviceId] : []);
+    const rawSteps = Array.isArray(appointment.steps) && appointment.steps.length > 0 ? appointment.steps : null;
+    const serviceIds = rawSteps
+      ? rawSteps.map((st: any) => st.serviceId)
+      : (appointment.serviceIds || appointment.services || (appointment.serviceId ? [appointment.serviceId] : []));
     if (!serviceIds.length) {
       return res.status(400).json({ error: "No se seleccionaron servicios" });
     }
@@ -55,14 +58,40 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
     const totalDuration = appointment.duration || selectedServicesDB.reduce((acc, s) => acc + s.duration, 0);
     const totalPrice = appointment.price ?? selectedServicesDB.reduce((acc, s) => acc + s.price, 0);
 
-    const availability = await isTimeSlotAvailable(
-      appointment.date,
-      appointment.professionalId,
-      totalDuration,
-      appointment.time
-    );
-    if (!availability.available) {
-      return res.status(409).json({ error: availability.reason || "Horario no disponible" });
+    const parseToMins = (t: string) => {
+      const [h, m] = t.split(":").map(Number);
+      return h * 60 + m;
+    };
+
+    if (rawSteps) {
+      // Check internal overlaps if the same professional is assigned multiple steps
+      const seenByProf = new Map<string, { start: number; end: number }[]>();
+      for (let i = 0; i < rawSteps.length; i++) {
+        const st = rawSteps[i];
+        const stAvail = await isTimeSlotAvailable(appointment.date, st.professionalId, st.duration, st.time);
+        if (!stAvail.available) {
+          return res.status(409).json({
+            error: stAvail.reason || `El horario ${st.time} ya no está disponible para uno de los servicios`,
+          });
+        }
+        const start = parseToMins(st.time);
+        const end = start + st.duration;
+        const prevList = seenByProf.get(st.professionalId) ?? [];
+        if (prevList.some((p) => start < p.end && end > p.start)) {
+          return res.status(409).json({ error: "Hay horarios superpuestos para una misma profesional" });
+        }
+        seenByProf.set(st.professionalId, [...prevList, { start, end }]);
+      }
+    } else {
+      const availability = await isTimeSlotAvailable(
+        appointment.date,
+        appointment.professionalId,
+        totalDuration,
+        appointment.time
+      );
+      if (!availability.available) {
+        return res.status(409).json({ error: availability.reason || "Horario no disponible" });
+      }
     }
 
     // 1. Find or create client (matching by normalized phone)
@@ -109,15 +138,22 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
     let currentStartTime = appointment.time;
     const appointmentIds = [];
     const serviceNames = [];
-    let remainingPrice = appointment.price;
+    const createdStepsInfo: { professionalId: string; serviceName: string; time: string }[] = [];
+    let remainingPrice = totalPrice;
 
     for (let i = 0; i < selectedServicesDB.length; i++) {
       const srv = selectedServicesDB[i];
+      const step = rawSteps ? rawSteps[i] : null;
+      const stepProfId = step ? step.professionalId : appointment.professionalId;
+      const stepTime = step ? step.time : currentStartTime;
+      const stepDuration = step ? step.duration : srv.duration;
+
       const appId = randomUUID();
       appointmentIds.push(appId);
       serviceNames.push(srv.name);
+      createdStepsInfo.push({ professionalId: stepProfId, serviceName: srv.name, time: stepTime });
 
-      let priceForThisService = srv.price;
+      let priceForThisService = step?.price ?? srv.price;
       if (i === selectedServicesDB.length - 1) {
         priceForThisService = remainingPrice;
       } else {
@@ -128,11 +164,11 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
       db.insert(appointments).values({
         id: appId,
         clientId,
-        professionalId: appointment.professionalId,
+        professionalId: stepProfId,
         serviceId: srv.id,
         date: appointment.date,
-        time: currentStartTime,
-        duration: srv.duration,
+        time: stepTime,
+        duration: stepDuration,
         price: Math.max(0, priceForThisService),
         status: "agendado",
         paymentMethod: appointment.paymentMethod || null,
@@ -152,12 +188,20 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
     }
 
     // 4. Fetch details for messages
-    const [prof] = await db.select().from(professionals).where(eq(professionals.id, appointment.professionalId)).limit(1);
     const allProfessionals = await db.select().from(professionals);
+    const profById = new Map(allProfessionals.map(p => [p.id, p]));
     const admin = allProfessionals.find(p => p.role?.toLowerCase() === "admin");
 
-    const professionalName = prof?.name ?? "el profesional";
-    const servicesListString = serviceNames.join(", ");
+    const distinctProfIds = [...new Set(createdStepsInfo.map(s => s.professionalId))];
+    const distinctProfs = distinctProfIds.map(id => profById.get(id)).filter((p): p is NonNullable<typeof p> => Boolean(p));
+    const professionalName = distinctProfs.length > 0
+      ? distinctProfs.map(p => p.name).join(" / ")
+      : "el profesional";
+
+    const servicesListString = rawSteps
+      ? createdStepsInfo.map(s => `${s.serviceName} (${s.time} hs · ${profById.get(s.professionalId)?.name ?? "Profesional"})`).join(", ")
+      : serviceNames.join(", ");
+
     const businessAddress = await getSetting("business_address", "Río Segundo, Córdoba");
     const whatsappEnabled = await getBoolSetting("whatsapp_notif");
 
@@ -176,15 +220,6 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
       (paymentLabel ? `💳 Forma de pago: ${paymentLabel}\n` : "") +
       `\n📍 ${businessAddress}\n\n` +
       `Si necesitás reprogramar, avisanos con al menos 24hs de anticipación.\n¡Gracias por elegirnos! 💜`;
-
-    const profMsg =
-      `🔔 *Nuevo turno asignado*\n\n` +
-      `👤 Cliente: ${client.name}\n` +
-      `📱 Teléfono: ${client.phone}\n` +
-      `📅 Fecha: ${appointment.date}\n` +
-      `⏰ Hora de inicio: ${appointment.time}\n` +
-      `💅 Servicio/s: ${servicesListString}` +
-      (paymentLabel ? `\n💳 Forma de pago: ${paymentLabel}` : "");
 
     const adminMsg =
       `🆕 *Nuevo turno reservado* (web)\n\n` +
@@ -215,13 +250,26 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
         })
       ];
 
-      // Notificar a la profesional asignada ÚNICAMENTE sobre su turno
-      if (notifyStaffTurns && prof?.phone) {
-        promises.push(cloudSendText(prof.phone, profMsg));
+      // Notificar a cada profesional asignada ÚNICAMENTE sobre sus turnos
+      if (notifyStaffTurns) {
+        for (const p of distinctProfs) {
+          if (!p.phone) continue;
+          const pSteps = createdStepsInfo.filter(s => s.professionalId === p.id);
+          const pServicesText = pSteps.map(s => `${s.serviceName} (${s.time} hs)`).join(", ");
+          const profMsg =
+            `🔔 *Nuevo turno asignado*\n\n` +
+            `👤 Cliente: ${client.name}\n` +
+            `📱 Teléfono: ${client.phone}\n` +
+            `📅 Fecha: ${appointment.date}\n` +
+            `⏰ Hora de inicio: ${pSteps[0]?.time ?? appointment.time}\n` +
+            `💅 Servicio/s: ${pServicesText}` +
+            (paymentLabel ? `\n💳 Forma de pago: ${paymentLabel}` : "");
+          promises.push(cloudSendText(p.phone, profMsg));
+        }
       }
 
       // Notificar a la administradora SOLO si el switch está activado
-      if (notifyAdminTurns && admin?.phone && admin.phone !== prof?.phone) {
+      if (notifyAdminTurns && admin?.phone && !distinctProfs.some(p => p.phone === admin.phone)) {
         promises.push(cloudSendText(admin.phone, adminMsg));
       }
 
@@ -413,6 +461,83 @@ router.get("/availability-days", async (req, res) => {
     return res.json({ daysByProfessional, dates: dateList });
   } catch (error) {
     logger.error({ error }, "Error fetching availability-days");
+    return res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// POST multi-professional sequential combo availability across next days
+router.post("/combo-availability", async (req, res) => {
+  try {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const items = rawItems
+      .map((it: any) => ({
+        serviceId: String(it?.serviceId || ""),
+        duration: Number(it?.duration) || 30,
+        professionalIds: Array.isArray(it?.professionalIds)
+          ? [...new Set(it.professionalIds.map((p: any) => String(p)).filter(Boolean))]
+          : [],
+      }))
+      .filter((it: any) => it.serviceId && it.professionalIds.length > 0);
+
+    if (items.length < 2) {
+      return res.status(400).json({ error: "Se requieren al menos 2 servicios con profesionales asignados" });
+    }
+
+    const { nowArgDate, nowMinutes } = getArgNow();
+    let dateList: string[] = Array.isArray(req.body?.dates)
+      ? req.body.dates
+          .map((d: any) => String(d).trim())
+          .filter((d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+          .slice(0, 31)
+      : [];
+
+    if (dateList.length === 0) {
+      const [y, m, d] = nowArgDate.split("-").map(Number);
+      for (let i = 0; i < 21; i++) {
+        const dt = new Date(Date.UTC(y, m - 1, d + i));
+        dateList.push(dt.toISOString().slice(0, 10));
+      }
+    }
+
+    const allProfIds = [...new Set<string>(items.flatMap((it: any) => it.professionalIds))];
+    const [allBlocked, allSchedules, allAppointments] = await Promise.all([
+      db.select().from(blocked_dates).where(inArray(blocked_dates.professionalId, allProfIds)),
+      db.select().from(professional_schedules).where(inArray(professional_schedules.professionalId, allProfIds)),
+      db.select({
+        professionalId: appointments.professionalId,
+        date: appointments.date,
+        time: appointments.time,
+        duration: appointments.duration,
+        status: appointments.status,
+      }).from(appointments).where(inArray(appointments.professionalId, allProfIds)),
+    ]);
+
+    const schedulesByProf = new Map<string, typeof allSchedules>();
+    const blockedByProf = new Map<string, Set<string>>();
+    const appointmentsByProf = new Map<string, typeof allAppointments>();
+
+    for (const profId of allProfIds) {
+      schedulesByProf.set(profId, allSchedules.filter((s) => s.professionalId === profId));
+      blockedByProf.set(profId, new Set(allBlocked.filter((b) => b.professionalId === profId).map((b) => b.date)));
+      appointmentsByProf.set(profId, allAppointments.filter((a) => a.professionalId === profId));
+    }
+
+    const days: Record<string, ReturnType<typeof findComboChainsForDate>> = {};
+    for (const dateStr of dateList) {
+      days[dateStr] = findComboChainsForDate({
+        date: dateStr,
+        items,
+        schedulesByProf,
+        blockedByProf,
+        appointmentsByProf,
+        nowArgDate,
+        nowMinutes,
+      });
+    }
+
+    return res.json({ days, dates: dateList });
+  } catch (error) {
+    logger.error({ error }, "Error fetching combo-availability");
     return res.status(500).json({ error: "Internal server error" });
   }
 });

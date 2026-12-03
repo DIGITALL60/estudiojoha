@@ -20,6 +20,13 @@ export const createBookingSchema = z.object({
       notes: z.string().optional().nullable(),
       voucherCode: z.string().optional().nullable(),
       paymentMethod: z.string().optional().nullable(),
+      steps: z.array(z.object({
+        serviceId: z.string().min(1),
+        professionalId: z.string().min(1),
+        time: z.string().regex(/^\d{2}:\d{2}$/, "Formato de hora inválido (HH:mm)"),
+        duration: z.number().int().positive(),
+        price: z.number().optional(),
+      })).optional(),
     }),
   }),
 });

@@ -13,6 +13,8 @@ import {
 
 interface Service { id: string; name: string; category: string; duration: number; price: number; }
 interface Professional { id: string; name: string; role: string; color: string; initial: string; photo?: string; }
+interface ComboStep { serviceId: string; professionalId: string; time: string; endTime: string; duration: number; }
+interface ComboOption { startTime: string; endTime: string; totalGapMinutes: number; steps: ComboStep[]; }
 
 interface BookingWizardProps {
   onClose: () => void;
@@ -57,6 +59,9 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
   const [loadingTimes, setLoadingTimes] = useState(false);
   const [availabilityByProf, setAvailabilityByProf] = useState<Record<string, Record<string, string[]>>>({});
   const [loadingDays, setLoadingDays] = useState(false);
+  const [comboDays, setComboDays] = useState<Record<string, ComboOption[]>>({});
+  const [loadingCombo, setLoadingCombo] = useState(false);
+  const [selectedComboOption, setSelectedComboOption] = useState<ComboOption | null>(null);
   const [loading, setLoading] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const [serviceWarning, setServiceWarning] = useState("");
@@ -259,6 +264,77 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
     [filteredProfessionals]
   );
 
+  const isComboMode =
+    selectedServices.length > 1 &&
+    filteredProfessionals.length === 0 &&
+    servicesWithoutProf.length === 0 &&
+    hasLoadedProfessionals;
+
+  const comboRequestItems = useMemo(() => {
+    return selectedServices.map(s => ({
+      serviceId: s.id,
+      duration: Number(s.duration) || 30,
+      professionalIds: (professionalsByServiceId.get(s.id) ?? []).map(p => p.id),
+    }));
+  }, [selectedServices, professionalsByServiceId]);
+
+  const comboItemsKey = useMemo(() => JSON.stringify(comboRequestItems), [comboRequestItems]);
+
+  useEffect(() => {
+    if (!isComboMode) {
+      setComboDays({});
+      setLoadingCombo(false);
+      setSelectedComboOption(null);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingCombo(true);
+    fetchAPI("/api/bookings/combo-availability", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        items: comboRequestItems,
+        dates: next21Days.map(formatISO),
+      }),
+    })
+      .then(async r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (cancelled) return;
+        setComboDays(data?.days && typeof data.days === "object" ? data.days : {});
+      })
+      .catch(() => {
+        if (!cancelled) setComboDays({});
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCombo(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isComboMode, comboItemsKey, comboRequestItems, next21Days]);
+
+  const nearestComboSlots = useMemo(() => {
+    if (!isComboMode) return [];
+    const list: { date: string; option: ComboOption }[] = [];
+    for (const d of next21Days) {
+      const dateStr = formatISO(d);
+      const options = comboDays[dateStr];
+      if (!Array.isArray(options) || options.length === 0) continue;
+      for (const opt of options) {
+        list.push({ date: dateStr, option: opt });
+      }
+    }
+    list.sort(
+      (a, b) =>
+        a.option.totalGapMinutes - b.option.totalGapMinutes ||
+        a.date.localeCompare(b.date) ||
+        a.option.startTime.localeCompare(b.option.startTime)
+    );
+    return list.slice(0, 4);
+  }, [isComboMode, next21Days, comboDays]);
+
   useEffect(() => {
     if (selectedServices.length === 0 || !profIdsKey) {
       setAvailabilityByProf({});
@@ -402,6 +478,14 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
   }, [selectedDate, selectedProfessional, selectedServices, availabilityByProf]);
 
   useEffect(() => {
+    if (isComboMode) {
+      if (selectedDate) return;
+      const firstComboDay = next21Days.find(d => (comboDays[formatISO(d)]?.length ?? 0) > 0);
+      if (firstComboDay) {
+        setSelectedDate(formatISO(firstComboDay));
+      }
+      return;
+    }
     if (!selectedProfessional || selectedDate) return;
     const profDays = availabilityByProf[selectedProfessional.id];
     if (!profDays) return;
@@ -409,7 +493,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
     if (firstAvailable) {
       setSelectedDate(formatISO(firstAvailable));
     }
-  }, [selectedProfessional, selectedDate, availabilityByProf, next21Days]);
+  }, [isComboMode, comboDays, selectedProfessional, selectedDate, availabilityByProf, next21Days]);
 
   useEffect(() => {
     if (filteredProfessionals.length === 1) {
@@ -436,6 +520,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
       setServiceWarning("");
     }
     setSelectedProfessional(null);
+    setSelectedComboOption(null);
     setSelectedDate("");
     setSelectedTime("");
     setSubmitError("");
@@ -474,7 +559,8 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
 
   const handleUpsellBooking = async () => {
     const currentUpsell = upsellSuggestions[selectedUpsellIndex];
-    if (!currentUpsell || !selectedProfessional) return;
+    const targetProfId = selectedProfessional?.id || selectedComboOption?.steps[selectedComboOption.steps.length - 1]?.professionalId;
+    if (!currentUpsell || !targetProfId) return;
     setUpsellBookingLoading(true);
     setUpsellBookingError("");
     try {
@@ -487,7 +573,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
           client: clientData,
           appointment: {
             serviceIds: [currentUpsell.service.id],
-            professionalId: selectedProfessional.id,
+            professionalId: targetProfId,
             date: currentUpsell.date,
             time: currentUpsell.time,
             duration: currentUpsell.service.duration,
@@ -530,7 +616,12 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
   };
 
   const handleSubmit = async () => {
-    if (!selectedProfessional) {
+    if (isComboMode) {
+      if (!selectedComboOption || !selectedDate) {
+        setSubmitError("Elegí un horario combinado para continuar");
+        return;
+      }
+    } else if (!selectedProfessional) {
       setSubmitError("Elegí una profesional para continuar");
       return;
     }
@@ -551,13 +642,44 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
       const basePrice = selectedServices.reduce((acc, s) => acc + s.price, 0);
       const totalPrice = computeFinalPrice(basePrice);
 
+      const serviceMap = new Map(selectedServices.map(s => [s.id, s]));
+      let comboStepsPayload: { serviceId: string; professionalId: string; time: string; duration: number; price: number }[] | undefined;
+
+      if (isComboMode && selectedComboOption) {
+        let remaining = totalPrice;
+        comboStepsPayload = selectedComboOption.steps.map((st, idx) => {
+          const svcPrice = serviceMap.get(st.serviceId)?.price ?? 0;
+          let stepPrice = basePrice > 0 ? Math.round((svcPrice / basePrice) * totalPrice) : 0;
+          if (idx === selectedComboOption.steps.length - 1) {
+            stepPrice = Math.max(0, remaining);
+          } else {
+            stepPrice = Math.min(Math.max(0, stepPrice), remaining);
+            remaining -= stepPrice;
+          }
+          return {
+            serviceId: st.serviceId,
+            professionalId: st.professionalId,
+            time: st.time,
+            duration: st.duration,
+            price: stepPrice,
+          };
+        });
+      }
+
+      const primaryProfId = isComboMode && selectedComboOption
+        ? selectedComboOption.steps[0].professionalId
+        : selectedProfessional!.id;
+      const startTimeToSend = isComboMode && selectedComboOption
+        ? selectedComboOption.startTime
+        : selectedTime;
+
       const payload = {
         serviceId: selectedServices[0]?.id,
         serviceIds: selectedServices.map(s => s.id),
         services: selectedServices.map(s => s.id),
-        professionalId: selectedProfessional.id,
+        professionalId: primaryProfId,
         date: selectedDate,
-        time: selectedTime,
+        time: startTimeToSend,
         duration: totalDuration,
         price: totalPrice,
         clientName: clientData.name,
@@ -566,6 +688,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
         notes: clientData.notes || undefined,
         paymentMethod,
         voucherCode: voucherStatus === "valid" ? voucherCode.toUpperCase() : undefined,
+        steps: comboStepsPayload,
       };
 
       const res = await fetchAPI("/api/bookings", {
@@ -591,10 +714,15 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
         setSuccess(true);
 
         // Buscar sugerencia con disponibilidad real
-        const endTime = addMinutes(selectedTime, totalDuration);
+        const endTime = isComboMode && selectedComboOption
+          ? selectedComboOption.endTime
+          : addMinutes(selectedTime, totalDuration);
+        const upsellProfId = isComboMode && selectedComboOption
+          ? selectedComboOption.steps[selectedComboOption.steps.length - 1].professionalId
+          : selectedProfessional!.id;
         const bookedCats = encodeURIComponent(selectedServices.map(s => s.category).join(","));
         setUpsellLoading(true);
-        fetchAPI(`/api/bookings/upsell-suggestion?date=${selectedDate}&professionalId=${selectedProfessional.id}&endTime=${endTime}&bookedCategories=${bookedCats}`)
+        fetchAPI(`/api/bookings/upsell-suggestion?date=${selectedDate}&professionalId=${upsellProfId}&endTime=${endTime}&bookedCategories=${bookedCats}`)
           .then(r => (r.ok && (r.headers.get("content-type") || "").includes("json") ? r.json() : null))
           .then(d => {
             const list = d?.suggestions || (d?.suggestion ? [d.suggestion] : []);
@@ -886,6 +1014,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                               onClick={() => {
                                 setSelectedServices([]);
                                 setSelectedProfessional(null);
+                                setSelectedComboOption(null);
                                 setSelectedDate("");
                                 setSelectedTime("");
                                 setSubmitError("");
@@ -943,18 +1072,16 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                       </div>
                     )}
 
-                    {selectedServices.length > 0 && hasLoadedProfessionals && filteredProfessionals.length === 0 && (
+                    {selectedServices.length > 0 && hasLoadedProfessionals && servicesWithoutProf.length > 0 && (
                       <div className="flex flex-col gap-2 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-3 text-xs text-amber-700 dark:text-amber-300">
                         <div className="flex items-start gap-2">
                           <AlertCircle size={15} className="shrink-0 mt-0.5" />
                           <span>
-                            {servicesWithoutProf.length > 0
-                              ? `No hay profesional asignado para: ${servicesWithoutProf.map(s => s.name).join(", ")}.`
-                              : "Ninguna profesional realiza todos los servicios seleccionados juntos. Quitá alguno para continuar."}
+                            {`No hay profesional asignado para: ${servicesWithoutProf.map(s => s.name).join(", ")}.`}
                           </span>
                         </div>
                         <div className="flex flex-wrap gap-1.5 pl-6">
-                          {selectedServices.map(sel => (
+                          {servicesWithoutProf.map(sel => (
                             <button
                               key={sel.id}
                               type="button"
@@ -1069,129 +1196,236 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
 
               <div className={`space-y-4 transition-opacity duration-300 ${selectedServices.length === 0 ? "opacity-30 pointer-events-none" : "opacity-100"}`}>
                 <h2 className="text-sm font-semibold flex items-center gap-2 text-foreground">
-                  <span className="text-primary text-lg leading-none">✦</span> Elegí tu profesional
+                  <span className="text-primary text-lg leading-none">✦</span>{" "}
+                  {isComboMode ? "Profesionales y turnos combinados" : "Elegí tu profesional"}
                 </h2>
 
-                <div className="flex items-center gap-4 overflow-x-auto pb-4 scrollbar-thin">
-                  {filteredProfessionals.length === 0 ? (
-                    <p className="text-xs text-muted-foreground">
-                      {selectedServices.length > 0 && hasLoadedProfessionals
-                        ? "Revisá el aviso de arriba y quitá alguno de los servicios para ver las profesionales disponibles."
-                        : "No hay profesionales disponibles para estos servicios."}
-                    </p>
-                  ) : (
-                    filteredProfessionals.map(p => {
-                      const isSelected = selectedProfessional?.id === p.id;
-                      const earliest = earliestSlotByProfId.get(p.id);
-                      const hasProfAvailabilityData = Boolean(availabilityByProf[p.id]);
-                      return (
-                        <button
-                          key={p.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedProfessional(p);
-                            setSelectedDate("");
-                            setSelectedTime("");
-                          }}
-                          className={`flex flex-col items-center min-w-[84px] gap-1.5 transition-all ${isSelected ? "opacity-100 scale-105" : "opacity-75 hover:opacity-100"}`}
-                        >
-                          <div
-                            className={`w-16 h-16 rounded-full flex items-center justify-center font-bold text-lg overflow-hidden ${isSelected ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""}`}
-                            style={{ backgroundColor: p.color + "22", border: `1px solid ${p.color}44`, color: p.color }}
-                          >
-                            {p.photo ? (
-                              <img src={p.photo} alt={p.name} className="w-full h-full object-cover" />
-                            ) : (
-                              p.initial
-                            )}
-                          </div>
-                          <span className={`text-xs font-medium text-center ${isSelected ? "text-primary" : "text-foreground"}`}>{p.name}</span>
-                          {hasProfAvailabilityData && (
-                            <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full whitespace-nowrap ${
-                              earliest
-                                ? "bg-primary/10 text-primary"
-                                : "bg-muted text-muted-foreground"
-                            }`}>
-                              {earliest ? `${formatShortDate(earliest.date)} · ${earliest.time}` : "Sin turnos"}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-
-                {selectedServices.length > 0 && filteredProfessionals.length > 0 && (loadingDays || nearestSlots.length > 0 || Object.keys(availabilityByProf).length > 0) && (
-                  <div className="rounded-2xl border border-primary/25 bg-primary/5 p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-primary flex items-center gap-1.5">
-                        <Sparkles size={12} />
-                        {selectedServices.length > 1 ? "Próximos turnos seguidos más cercanos" : "Turnos más cercanos disponibles"}
-                      </span>
-                      {selectedServices.length > 1 && totalSelectedDuration > 0 && (
-                        <span className="text-[10px] text-muted-foreground font-medium">
-                          {totalSelectedDuration} min de corrido
-                        </span>
-                      )}
-                    </div>
-                    {loadingDays && nearestSlots.length === 0 ? (
-                      <p className="text-xs text-muted-foreground animate-pulse py-1">Buscando los turnos más cercanos...</p>
-                    ) : nearestSlots.length === 0 ? (
-                      <p className="text-xs text-muted-foreground py-1">
-                        {selectedServices.length > 1 && totalSelectedDuration > 0
-                          ? `No hay un bloque continuo de ${totalSelectedDuration} min en los próximos 21 días. Probá reservando los servicios por separado.`
-                          : "No hay turnos disponibles en los próximos 21 días para estos servicios."}
+                {isComboMode ? (
+                  <div className="space-y-3">
+                    <div className="rounded-2xl border border-border/60 bg-card p-3.5 space-y-2">
+                      <p className="text-xs text-muted-foreground">
+                        Tus servicios los realizan distintas profesionales. Buscamos horarios para que salgas de uno y sigas directo con el otro:
                       </p>
-                    ) : (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {nearestSlots.map(slot => {
-                          const endTime = addMinutes(slot.time, totalSelectedDuration || 30);
-                          const isCurrent =
-                            selectedProfessional?.id === slot.prof.id &&
-                            selectedDate === slot.date &&
-                            selectedTime === slot.time;
+                      <div className="space-y-1.5">
+                        {selectedServices.map((svc, idx) => {
+                          const svcProfs = professionalsByServiceId.get(svc.id) ?? [];
                           return (
-                            <button
-                              key={`${slot.prof.id}-${slot.date}-${slot.time}`}
-                              type="button"
-                              onClick={() => {
-                                setSelectedProfessional(slot.prof);
-                                setSelectedDate(slot.date);
-                                setSelectedTime(slot.time);
-                                requestAnimationFrame(() => {
-                                  detailsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-                                });
-                              }}
-                              className={`p-2.5 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
-                                isCurrent
-                                  ? "border-primary bg-primary/15 shadow-sm"
-                                  : "border-border/60 bg-card hover:border-primary/50"
-                              }`}
-                            >
-                              <div className="min-w-0">
-                                <p className="text-xs font-bold text-foreground truncate">
-                                  {formatShortDate(slot.date)} · {slot.time}
-                                  {selectedServices.length > 1 && totalSelectedDuration > 0 ? ` a ${endTime} hs` : " hs"}
-                                </p>
-                                <p className="text-[11px] text-muted-foreground truncate">
-                                  con <span className="font-medium text-foreground">{slot.prof.name}</span>
-                                </p>
-                              </div>
-                              <span className={`text-[10px] font-bold px-2 py-1 rounded-full shrink-0 ${
-                                isCurrent ? "bg-primary text-primary-foreground" : "bg-primary/10 text-primary"
-                              }`}>
-                                {isCurrent ? "Elegido" : "Elegir"}
+                            <div key={svc.id} className="flex items-center justify-between gap-2 text-xs">
+                              <span className="font-medium text-foreground truncate">
+                                {idx + 1}. {svc.name} ({svc.duration} min)
                               </span>
-                            </button>
+                              <span className="text-[11px] text-primary font-semibold shrink-0">
+                                {svcProfs.map(p => p.name).join(" / ")}
+                              </span>
+                            </div>
                           );
                         })}
                       </div>
+                    </div>
+
+                    {(loadingCombo || nearestComboSlots.length > 0 || Object.keys(comboDays).length > 0) && (
+                      <div className="rounded-2xl border border-primary/25 bg-primary/5 p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-primary flex items-center gap-1.5">
+                            <Sparkles size={12} /> Próximos turnos seguidos más cercanos
+                          </span>
+                        </div>
+                        {loadingCombo && nearestComboSlots.length === 0 ? (
+                          <p className="text-xs text-muted-foreground animate-pulse py-1">Combinando agendas de las profesionales...</p>
+                        ) : nearestComboSlots.length === 0 ? (
+                          <p className="text-xs text-muted-foreground py-1">
+                            No encontramos horarios seguidos disponibles para estos servicios en los próximos 21 días. Probá reservando por separado.
+                          </p>
+                        ) : (
+                          <div className="grid grid-cols-1 gap-2">
+                            {nearestComboSlots.map(({ date, option }) => {
+                              const isCurrent =
+                                selectedDate === date &&
+                                selectedComboOption?.startTime === option.startTime &&
+                                selectedComboOption.steps.map(s => s.professionalId + s.serviceId).join() ===
+                                  option.steps.map(s => s.professionalId + s.serviceId).join();
+                              return (
+                                <button
+                                  key={`${date}-${option.startTime}-${option.steps.map(s => s.professionalId + s.serviceId).join("-")}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedDate(date);
+                                    setSelectedComboOption(option);
+                                    setSelectedTime(option.startTime);
+                                    requestAnimationFrame(() => {
+                                      detailsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                                    });
+                                  }}
+                                  className={`p-3 rounded-xl border text-left transition-all flex items-center justify-between gap-3 ${
+                                    isCurrent
+                                      ? "border-primary bg-primary/15 shadow-sm"
+                                      : "border-border/60 bg-card hover:border-primary/50"
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="text-xs font-bold text-foreground">
+                                        {formatShortDate(date)} · {option.startTime} a {option.endTime} hs
+                                      </span>
+                                      <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                        option.totalGapMinutes === 0
+                                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                                          : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                      }`}>
+                                        {option.totalGapMinutes === 0 ? "Sin espera" : `${option.totalGapMinutes} min entre turnos`}
+                                      </span>
+                                    </div>
+                                    <div className="space-y-0.5 text-[11px] text-muted-foreground">
+                                      {option.steps.map((st, idx) => {
+                                        const svcName = selectedServices.find(s => s.id === st.serviceId)?.name ?? "Servicio";
+                                        const profName = professionals.find(p => p.id === st.professionalId)?.name ?? "Profesional";
+                                        return (
+                                          <p key={`${st.serviceId}-${idx}`} className="truncate">
+                                            <span className="font-semibold text-foreground">{st.time}</span> {svcName} · <span className="text-primary font-medium">{profName}</span>
+                                          </p>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                  <span className={`text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0 ${
+                                    isCurrent ? "bg-primary text-primary-foreground" : "bg-primary/10 text-primary"
+                                  }`}>
+                                    {isCurrent ? "Elegido" : "Elegir"}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-4 overflow-x-auto pb-4 scrollbar-thin">
+                      {filteredProfessionals.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">
+                          {selectedServices.length > 0 && hasLoadedProfessionals
+                            ? "Revisá el aviso de arriba para continuar."
+                            : "No hay profesionales disponibles para estos servicios."}
+                        </p>
+                      ) : (
+                        filteredProfessionals.map(p => {
+                          const isSelected = selectedProfessional?.id === p.id;
+                          const earliest = earliestSlotByProfId.get(p.id);
+                          const hasProfAvailabilityData = Boolean(availabilityByProf[p.id]);
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedProfessional(p);
+                                setSelectedComboOption(null);
+                                setSelectedDate("");
+                                setSelectedTime("");
+                              }}
+                              className={`flex flex-col items-center min-w-[84px] gap-1.5 transition-all ${isSelected ? "opacity-100 scale-105" : "opacity-75 hover:opacity-100"}`}
+                            >
+                              <div
+                                className={`w-16 h-16 rounded-full flex items-center justify-center font-bold text-lg overflow-hidden ${isSelected ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""}`}
+                                style={{ backgroundColor: p.color + "22", border: `1px solid ${p.color}44`, color: p.color }}
+                              >
+                                {p.photo ? (
+                                  <img src={p.photo} alt={p.name} className="w-full h-full object-cover" />
+                                ) : (
+                                  p.initial
+                                )}
+                              </div>
+                              <span className={`text-xs font-medium text-center ${isSelected ? "text-primary" : "text-foreground"}`}>{p.name}</span>
+                              {hasProfAvailabilityData && (
+                                <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full whitespace-nowrap ${
+                                  earliest
+                                    ? "bg-primary/10 text-primary"
+                                    : "bg-muted text-muted-foreground"
+                                }`}>
+                                  {earliest ? `${formatShortDate(earliest.date)} · ${earliest.time}` : "Sin turnos"}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {selectedServices.length > 0 && filteredProfessionals.length > 0 && (loadingDays || nearestSlots.length > 0 || Object.keys(availabilityByProf).length > 0) && (
+                      <div className="rounded-2xl border border-primary/25 bg-primary/5 p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-primary flex items-center gap-1.5">
+                            <Sparkles size={12} />
+                            {selectedServices.length > 1 ? "Próximos turnos seguidos más cercanos" : "Turnos más cercanos disponibles"}
+                          </span>
+                          {selectedServices.length > 1 && totalSelectedDuration > 0 && (
+                            <span className="text-[10px] text-muted-foreground font-medium">
+                              {totalSelectedDuration} min de corrido
+                            </span>
+                          )}
+                        </div>
+                        {loadingDays && nearestSlots.length === 0 ? (
+                          <p className="text-xs text-muted-foreground animate-pulse py-1">Buscando los turnos más cercanos...</p>
+                        ) : nearestSlots.length === 0 ? (
+                          <p className="text-xs text-muted-foreground py-1">
+                            {selectedServices.length > 1 && totalSelectedDuration > 0
+                              ? `No hay un bloque continuo de ${totalSelectedDuration} min en los próximos 21 días. Probá reservando los servicios por separado.`
+                              : "No hay turnos disponibles en los próximos 21 días para estos servicios."}
+                          </p>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {nearestSlots.map(slot => {
+                              const endTime = addMinutes(slot.time, totalSelectedDuration || 30);
+                              const isCurrent =
+                                selectedProfessional?.id === slot.prof.id &&
+                                selectedDate === slot.date &&
+                                selectedTime === slot.time;
+                              return (
+                                <button
+                                  key={`${slot.prof.id}-${slot.date}-${slot.time}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedProfessional(slot.prof);
+                                    setSelectedComboOption(null);
+                                    setSelectedDate(slot.date);
+                                    setSelectedTime(slot.time);
+                                    requestAnimationFrame(() => {
+                                      detailsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                                    });
+                                  }}
+                                  className={`p-2.5 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+                                    isCurrent
+                                      ? "border-primary bg-primary/15 shadow-sm"
+                                      : "border-border/60 bg-card hover:border-primary/50"
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-bold text-foreground truncate">
+                                      {formatShortDate(slot.date)} · {slot.time}
+                                      {selectedServices.length > 1 && totalSelectedDuration > 0 ? ` a ${endTime} hs` : " hs"}
+                                    </p>
+                                    <p className="text-[11px] text-muted-foreground truncate">
+                                      con <span className="font-medium text-foreground">{slot.prof.name}</span>
+                                    </p>
+                                  </div>
+                                  <span className={`text-[10px] font-bold px-2 py-1 rounded-full shrink-0 ${
+                                    isCurrent ? "bg-primary text-primary-foreground" : "bg-primary/10 text-primary"
+                                  }`}>
+                                    {isCurrent ? "Elegido" : "Elegir"}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
 
-              <div className={`space-y-4 transition-opacity duration-300 ${(!selectedServices.length || !selectedProfessional) ? "opacity-30 pointer-events-none" : "opacity-100"}`}>
+              <div className={`space-y-4 transition-opacity duration-300 ${(!selectedServices.length || (!selectedProfessional && !isComboMode)) ? "opacity-30 pointer-events-none" : "opacity-100"}`}>
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold flex items-center gap-2 text-foreground">
                     <span className="text-primary text-lg leading-none">✦</span> Elegí fecha y hora
@@ -1203,121 +1437,204 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                   )}
                 </div>
 
-                {availableDays.length === 0 ? (
-                  <p className="text-xs text-muted-foreground text-center py-4 border border-dashed border-border/50 rounded-xl">
-                    No hay días disponibles en las próximas 3 semanas para esta profesional.
-                  </p>
-                ) : (
-                  <div className="flex gap-2 overflow-x-auto pb-2 scrollbar-thin">
-                    {availableDays.map(d => {
-                      const dateISO = formatISO(d);
-                      const isSelected = selectedDate === dateISO;
-                      const profDays = selectedProfessional ? availabilityByProf[selectedProfessional.id] : undefined;
-                      const dayTimes = profDays?.[dateISO];
-                      const hasNoTimes = Boolean(profDays) && Array.isArray(dayTimes) && dayTimes.length === 0;
+                {(() => {
+                  const daysList = isComboMode ? next21Days.filter(d => d.getDay() !== 0) : availableDays;
+                  if (daysList.length === 0) {
+                    return (
+                      <p className="text-xs text-muted-foreground text-center py-4 border border-dashed border-border/50 rounded-xl">
+                        No hay días disponibles en las próximas 3 semanas.
+                      </p>
+                    );
+                  }
+                  return (
+                    <div className="flex gap-2 overflow-x-auto pb-2 scrollbar-thin">
+                      {daysList.map(d => {
+                        const dateISO = formatISO(d);
+                        const isSelected = selectedDate === dateISO;
+                        const hasNoTimes = isComboMode
+                          ? Object.keys(comboDays).length > 0 && (comboDays[dateISO]?.length ?? 0) === 0
+                          : (() => {
+                              const profDays = selectedProfessional ? availabilityByProf[selectedProfessional.id] : undefined;
+                              const dayTimes = profDays?.[dateISO];
+                              return Boolean(profDays) && Array.isArray(dayTimes) && dayTimes.length === 0;
+                            })();
 
-                      return (
-                        <button
-                          key={dateISO}
-                          type="button"
-                          disabled={hasNoTimes}
-                          onClick={() => {
-                            if (hasNoTimes) return;
-                            setSelectedDate(dateISO);
-                            requestAnimationFrame(() => {
-                              timesSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-                            });
-                          }}
-                          className={`flex flex-col items-center justify-center min-w-[68px] h-[74px] rounded-xl border transition-all flex-shrink-0 ${
-                            hasNoTimes
-                              ? "bg-muted/40 border-border/30 text-muted-foreground/50 opacity-55 cursor-not-allowed"
-                              : isSelected
-                              ? "bg-primary/10 border-primary text-primary"
-                              : "bg-transparent border-border/50 hover:border-primary/50 text-muted-foreground"
-                          }`}
-                        >
-                          <span className="text-[10px] font-bold uppercase tracking-wider">{DAYS_SHORT[d.getDay()]}</span>
-                          <span className={`text-xl font-bold my-0.5 ${isSelected ? "text-primary" : hasNoTimes ? "line-through text-muted-foreground/60" : "text-foreground"}`}>
-                            {d.getDate()}
-                          </span>
-                          <span className={`text-[9px] uppercase tracking-wider ${hasNoTimes ? "font-semibold text-muted-foreground/80" : ""}`}>
-                            {hasNoTimes ? "Sin turnos" : d.toLocaleString("es", { month: "short" })}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                        return (
+                          <button
+                            key={dateISO}
+                            type="button"
+                            disabled={hasNoTimes}
+                            onClick={() => {
+                              if (hasNoTimes) return;
+                              setSelectedDate(dateISO);
+                              if (isComboMode) {
+                                setSelectedComboOption(null);
+                                setSelectedTime("");
+                              }
+                              requestAnimationFrame(() => {
+                                timesSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                              });
+                            }}
+                            className={`flex flex-col items-center justify-center min-w-[68px] h-[74px] rounded-xl border transition-all flex-shrink-0 ${
+                              hasNoTimes
+                                ? "bg-muted/40 border-border/30 text-muted-foreground/50 opacity-55 cursor-not-allowed"
+                                : isSelected
+                                ? "bg-primary/10 border-primary text-primary"
+                                : "bg-transparent border-border/50 hover:border-primary/50 text-muted-foreground"
+                            }`}
+                          >
+                            <span className="text-[10px] font-bold uppercase tracking-wider">{DAYS_SHORT[d.getDay()]}</span>
+                            <span className={`text-xl font-bold my-0.5 ${isSelected ? "text-primary" : hasNoTimes ? "line-through text-muted-foreground/60" : "text-foreground"}`}>
+                              {d.getDate()}
+                            </span>
+                            <span className={`text-[9px] uppercase tracking-wider ${hasNoTimes ? "font-semibold text-muted-foreground/80" : ""}`}>
+                              {hasNoTimes ? "Sin turnos" : d.toLocaleString("es", { month: "short" })}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
 
                 <div ref={timesSectionRef} className="space-y-3">
                   {selectedDate ? (
-                    <div className="pt-2 space-y-3">
-                      {loadingTimes ? (
-                        <p className="text-xs text-muted-foreground animate-pulse text-center py-4">Cargando horarios...</p>
-                      ) : availableTimes.length === 0 ? (
-                        <p className="text-xs text-muted-foreground text-center py-4 border border-dashed border-border/50 rounded-xl">
-                          No hay horarios disponibles para esta fecha. Probá con otro día arriba.
-                        </p>
-                      ) : (
-                        <>
-                          <div className="grid grid-cols-3 gap-3">
-                            {availableTimes.map(t => (
-                              <button
-                                key={t}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedTime(t);
-                                  requestAnimationFrame(() => {
-                                    detailsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-                                  });
-                                }}
-                                className={`py-3 rounded-xl text-sm font-medium border transition-all ${
-                                  selectedTime === t ? "bg-primary border-primary text-primary-foreground" : "bg-transparent border-border/50 hover:border-primary/50 text-foreground"
-                                }`}
-                              >
-                                {t}
-                              </button>
-                            ))}
+                    isComboMode ? (
+                      <div className="pt-2 space-y-2.5">
+                        {loadingCombo ? (
+                          <p className="text-xs text-muted-foreground animate-pulse text-center py-4">Buscando combinaciones disponibles...</p>
+                        ) : (comboDays[selectedDate]?.length ?? 0) === 0 ? (
+                          <p className="text-xs text-muted-foreground text-center py-4 border border-dashed border-border/50 rounded-xl">
+                            No hay horarios combinados disponibles para esta fecha. Probá con otro día arriba.
+                          </p>
+                        ) : (
+                          <div className="space-y-2">
+                            {(comboDays[selectedDate] ?? []).map((opt, idx) => {
+                              const sig = opt.steps.map(s => `${s.serviceId}-${s.professionalId}-${s.time}`).join("|");
+                              const currentSig = selectedComboOption?.steps.map(s => `${s.serviceId}-${s.professionalId}-${s.time}`).join("|");
+                              const isCurrent = sig === currentSig;
+                              return (
+                                <button
+                                  key={`${sig}-${idx}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedComboOption(opt);
+                                    setSelectedTime(opt.startTime);
+                                    requestAnimationFrame(() => {
+                                      detailsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                                    });
+                                  }}
+                                  className={`w-full p-3.5 rounded-xl border text-left transition-all flex items-center justify-between gap-3 ${
+                                    isCurrent
+                                      ? "border-primary bg-primary/10 shadow-sm"
+                                      : "border-border/50 bg-card hover:border-primary/50"
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="text-sm font-bold text-foreground">
+                                        {opt.startTime} a {opt.endTime} hs
+                                      </span>
+                                      <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                        opt.totalGapMinutes === 0
+                                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                                          : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                      }`}>
+                                        {opt.totalGapMinutes === 0 ? "Turnos seguidos sin espera" : `${opt.totalGapMinutes} min entre turnos`}
+                                      </span>
+                                    </div>
+                                    <div className="space-y-0.5 text-xs text-muted-foreground">
+                                      {opt.steps.map((st, sIdx) => {
+                                        const svcName = selectedServices.find(s => s.id === st.serviceId)?.name ?? "Servicio";
+                                        const profName = professionals.find(p => p.id === st.professionalId)?.name ?? "Profesional";
+                                        return (
+                                          <p key={`${st.serviceId}-${sIdx}`} className="truncate">
+                                            <span className="font-semibold text-foreground">{st.time} – {st.endTime}</span> · {svcName} (<span className="text-primary font-medium">{profName}</span>)
+                                          </p>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                  <div className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 ${
+                                    isCurrent ? "bg-primary border-primary" : "border-muted-foreground/30"
+                                  }`}>
+                                    {isCurrent && <CheckCircle2 size={12} className="text-primary-foreground" />}
+                                  </div>
+                                </button>
+                              );
+                            })}
                           </div>
-
-                          {selectedServices.length > 1 && selectedTime && totalSelectedDuration > 0 && (
-                            <div className="rounded-xl border border-primary/25 bg-primary/5 p-3.5 space-y-2 text-xs">
-                              <div className="flex items-center justify-between font-semibold text-foreground">
-                                <span>Turnos seguidos sin espera</span>
-                                <span className="text-primary">
-                                  {selectedTime} a {addMinutes(selectedTime, totalSelectedDuration)} hs
-                                </span>
-                              </div>
-                              <div className="space-y-1 text-[11px] text-muted-foreground">
-                                {(() => {
-                                  let cursor = selectedTime;
-                                  return selectedServices.map((svc, idx) => {
-                                    const start = cursor;
-                                    const end = addMinutes(cursor, Number(svc.duration) || 0);
-                                    cursor = end;
-                                    return (
-                                      <div key={svc.id} className="flex items-center justify-between">
-                                        <span className="truncate pr-2">
-                                          {idx + 1}. {svc.name}
-                                        </span>
-                                        <span className="font-medium text-foreground shrink-0">
-                                          {start} – {end}
-                                        </span>
-                                      </div>
-                                    );
-                                  });
-                                })()}
-                              </div>
-                              <p className="text-[10px] text-muted-foreground">
-                                Ingresás a un servicio y seguís directo con el siguiente, sin turnos intermedios.
-                              </p>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="pt-2 space-y-3">
+                        {loadingTimes ? (
+                          <p className="text-xs text-muted-foreground animate-pulse text-center py-4">Cargando horarios...</p>
+                        ) : availableTimes.length === 0 ? (
+                          <p className="text-xs text-muted-foreground text-center py-4 border border-dashed border-border/50 rounded-xl">
+                            No hay horarios disponibles para esta fecha. Probá con otro día arriba.
+                          </p>
+                        ) : (
+                          <>
+                            <div className="grid grid-cols-3 gap-3">
+                              {availableTimes.map(t => (
+                                <button
+                                  key={t}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedTime(t);
+                                    requestAnimationFrame(() => {
+                                      detailsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                                    });
+                                  }}
+                                  className={`py-3 rounded-xl text-sm font-medium border transition-all ${
+                                    selectedTime === t ? "bg-primary border-primary text-primary-foreground" : "bg-transparent border-border/50 hover:border-primary/50 text-foreground"
+                                  }`}
+                                >
+                                  {t}
+                                </button>
+                              ))}
                             </div>
-                          )}
-                        </>
-                      )}
-                    </div>
+
+                            {selectedServices.length > 1 && selectedTime && totalSelectedDuration > 0 && (
+                              <div className="rounded-xl border border-primary/25 bg-primary/5 p-3.5 space-y-2 text-xs">
+                                <div className="flex items-center justify-between font-semibold text-foreground">
+                                  <span>Turnos seguidos sin espera</span>
+                                  <span className="text-primary">
+                                    {selectedTime} a {addMinutes(selectedTime, totalSelectedDuration)} hs
+                                  </span>
+                                </div>
+                                <div className="space-y-1 text-[11px] text-muted-foreground">
+                                  {(() => {
+                                    let cursor = selectedTime;
+                                    return selectedServices.map((svc, idx) => {
+                                      const start = cursor;
+                                      const end = addMinutes(cursor, Number(svc.duration) || 0);
+                                      cursor = end;
+                                      return (
+                                        <div key={svc.id} className="flex items-center justify-between">
+                                          <span className="truncate pr-2">
+                                            {idx + 1}. {svc.name}
+                                          </span>
+                                          <span className="font-medium text-foreground shrink-0">
+                                            {start} – {end}
+                                          </span>
+                                        </div>
+                                      );
+                                    });
+                                  })()}
+                                </div>
+                                <p className="text-[10px] text-muted-foreground">
+                                  Ingresás a un servicio y seguís directo con el siguiente, sin turnos intermedios.
+                                </p>
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )
                   ) : (
-                    selectedServices.length > 0 && selectedProfessional && availableDays.length > 0 && (
+                    selectedServices.length > 0 && (selectedProfessional || isComboMode) && (
                       <p className="text-xs text-muted-foreground text-center py-3 border border-dashed border-border/50 rounded-xl">
                         Tocá un día arriba para ver los horarios disponibles
                       </p>
@@ -1326,7 +1643,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                 </div>
               </div>
 
-              <div ref={detailsSectionRef} className={`space-y-4 pt-8 border-t border-border/30 ${(!selectedServices.length || !selectedProfessional || !selectedDate || !selectedTime) ? "hidden" : "block"}`}>
+              <div ref={detailsSectionRef} className={`space-y-4 pt-8 border-t border-border/30 ${(!selectedServices.length || !selectedDate || (isComboMode ? !selectedComboOption : (!selectedProfessional || !selectedTime))) ? "hidden" : "block"}`}>
                 <h2 className="text-sm font-semibold flex items-center gap-2 text-foreground">
                   <span className="text-primary text-lg leading-none">✦</span> Completá tus datos
                 </h2>
