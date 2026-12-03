@@ -181,6 +181,7 @@ function initSchema() {
     try { sqlite.exec("ALTER TABLE professionals ADD COLUMN sales_target integer DEFAULT 0"); } catch (e) {}
     try { sqlite.exec("ALTER TABLE professionals ADD COLUMN photo text"); } catch (e) {}
     try { sqlite.exec("ALTER TABLE services ADD COLUMN image_url text"); } catch (e) {}
+    try { sqlite.exec("ALTER TABLE services ADD COLUMN labor_cost integer DEFAULT 0"); } catch (e) {}
     try { sqlite.exec("ALTER TABLE vouchers ADD COLUMN client_id text"); } catch (e) {}
     try { sqlite.exec("ALTER TABLE vouchers ADD COLUMN expires_at integer"); } catch (e) {}
     try { sqlite.exec("ALTER TABLE vouchers ADD COLUMN used_at integer"); } catch (e) {}

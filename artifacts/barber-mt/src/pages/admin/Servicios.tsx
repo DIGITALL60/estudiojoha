@@ -1,7 +1,7 @@
 import { fetchAPI } from "@/lib/api";
 import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Plus, Search, Clock, DollarSign, Edit2, Trash2, X, Save, AlertCircle, Sparkles, Eye, Zap, Sun, Droplets, PartyPopper, Scissors, Activity, Loader2 } from "lucide-react";
+import { Plus, Search, Clock, DollarSign, Edit2, Trash2, X, Save, AlertCircle, Sparkles, Eye, Zap, Sun, Droplets, PartyPopper, Scissors, Activity, Loader2, FolderPlus, ArrowRightLeft, Check } from "lucide-react";
 import AdminLayout from "./AdminLayout";
 
 const CATEGORY_ICONS: Record<string, any> = {
@@ -369,21 +369,66 @@ export default function Servicios() {
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState<Service | null>(null);
+  const [savedCategories, setSavedCategories] = useState<string[]>([]);
 
-  const dynamicCategories = ["Todas", ...new Set(services.map(s => s.category))];
+  // Category creation / rename modals
+  const [showNewCategoryModal, setShowNewCategoryModal] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState("");
+  const [renamingCategory, setRenamingCategory] = useState<string | null>(null);
+  const [renameCategoryValue, setRenameCategoryValue] = useState("");
+  const [savingCategory, setSavingCategory] = useState(false);
+
+  // Move services modals
+  const [moveTargetCategory, setMoveTargetCategory] = useState<string | null>(null);
+  const [selectedToMoveIds, setSelectedToMoveIds] = useState<string[]>([]);
+  const [moveSearch, setMoveSearch] = useState("");
+  const [movingServices, setMovingServices] = useState(false);
+  const [movingSingleService, setMovingSingleService] = useState<Service | null>(null);
+  const [singleMoveDest, setSingleMoveDest] = useState("");
+
+  const allCategories = Array.from(
+    new Set([...savedCategories, ...services.map(s => s.category).filter(Boolean)])
+  );
+  const dynamicCategories = ["Todas", ...allCategories];
+
+  const persistCategories = async (nextCategories: string[]) => {
+    const clean = Array.from(new Set(nextCategories.map(c => c.trim()).filter(Boolean)));
+    setSavedCategories(clean);
+    localStorage.setItem("estudiojoha_service_categories", JSON.stringify(clean));
+    await fetchAPI("/api/data/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ service_categories: JSON.stringify(clean) }),
+    }).catch(() => {});
+  };
 
   useEffect(() => {
     Promise.all([
       fetchAPI("/api/data/services").then(r => r.json()),
       fetchAPI("/api/data/products").then(r => r.json()),
       fetchAPI("/api/data/service-products").then(r => r.json()),
-      fetchAPI("/api/data/reports/services-30d").then(r => r.json())
+      fetchAPI("/api/data/reports/services-30d").then(r => r.json()),
+      fetchAPI("/api/data/settings").then(r => r.json()).catch(() => ({})),
     ])
-    .then(([svcs, prods, recipeLinks, reps]) => {
-      setServices(svcs);
-      setProducts(prods);
-      setServiceProducts(recipeLinks);
+    .then(([svcs, prods, recipeLinks, reps, settings]) => {
+      const svcList = Array.isArray(svcs) ? svcs : [];
+      setServices(svcList);
+      setProducts(Array.isArray(prods) ? prods : []);
+      setServiceProducts(Array.isArray(recipeLinks) ? recipeLinks : []);
       setReports(reps);
+
+      let storedCats: string[] = [];
+      try {
+        if (settings?.service_categories) {
+          const parsed = JSON.parse(settings.service_categories);
+          if (Array.isArray(parsed)) storedCats = parsed;
+        } else {
+          const localCats = localStorage.getItem("estudiojoha_service_categories");
+          if (localCats) storedCats = JSON.parse(localCats);
+        }
+      } catch {}
+      const merged = Array.from(new Set([...storedCats, ...svcList.map((s: Service) => s.category).filter(Boolean)]));
+      setSavedCategories(merged);
     })
     .catch(console.error)
     .finally(() => setLoading(false));
@@ -394,6 +439,9 @@ export default function Servicios() {
       setServices(prev => [...prev, saved]);
     } else {
       setServices(prev => prev.map(s => s.id === saved.id ? saved : s));
+    }
+    if (saved.category && !savedCategories.includes(saved.category)) {
+      persistCategories([...savedCategories, saved.category]);
     }
     fetchAPI("/api/data/service-products")
       .then(r => r.json())
@@ -411,8 +459,123 @@ export default function Servicios() {
     }
   };
 
-  const handleNewService = () => {
-    setEditing({ id: "", name: "", category: "", duration: 60, price: 0, cod: "", recipes: [] });
+  const handleNewServiceInCategory = (category: string) => {
+    setEditing({ id: "", name: "", category, duration: 60, price: 0, cod: "", recipes: [] });
+  };
+
+  const handleCreateCategory = async () => {
+    const trimmed = newCategoryName.trim();
+    if (!trimmed) return;
+    setSavingCategory(true);
+    try {
+      if (!allCategories.some(c => c.toLowerCase() === trimmed.toLowerCase())) {
+        await persistCategories([...allCategories, trimmed]);
+      }
+      setActiveCategory(trimmed);
+      setNewCategoryName("");
+      setShowNewCategoryModal(false);
+    } finally {
+      setSavingCategory(false);
+    }
+  };
+
+  const handleRenameCategory = async () => {
+    if (!renamingCategory) return;
+    const trimmed = renameCategoryValue.trim();
+    if (!trimmed || trimmed === renamingCategory) {
+      setRenamingCategory(null);
+      return;
+    }
+    setSavingCategory(true);
+    try {
+      const affectedIds = services.filter(s => s.category === renamingCategory).map(s => s.id);
+      if (affectedIds.length > 0) {
+        const res = await fetchAPI("/api/data/services/move-category", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ serviceIds: affectedIds, category: trimmed }),
+        });
+        if (!res.ok) throw new Error();
+        setServices(prev => prev.map(s => (s.category === renamingCategory ? { ...s, category: trimmed } : s)));
+      }
+      const nextCats = allCategories.map(c => (c === renamingCategory ? trimmed : c));
+      await persistCategories(nextCats);
+      if (activeCategory === renamingCategory) setActiveCategory(trimmed);
+      setRenamingCategory(null);
+    } catch {
+      alert("Error al renombrar la categoría");
+    } finally {
+      setSavingCategory(false);
+    }
+  };
+
+  const handleDeleteEmptyCategory = async (cat: string) => {
+    const count = services.filter(s => s.category === cat).length;
+    if (count > 0) {
+      alert("Mové o eliminá los servicios de esta categoría antes de eliminarla.");
+      return;
+    }
+    if (!confirm(`¿Eliminar la categoría vacía "${cat}"?`)) return;
+    const nextCats = allCategories.filter(c => c !== cat);
+    await persistCategories(nextCats);
+    if (activeCategory === cat) setActiveCategory("Todas");
+  };
+
+  const openMoveIntoCategory = (cat: string) => {
+    setMoveTargetCategory(cat);
+    setSelectedToMoveIds([]);
+    setMoveSearch("");
+  };
+
+  const handleBulkMoveServices = async () => {
+    if (!moveTargetCategory || selectedToMoveIds.length === 0) return;
+    setMovingServices(true);
+    try {
+      const res = await fetchAPI("/api/data/services/move-category", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ serviceIds: selectedToMoveIds, category: moveTargetCategory }),
+      });
+      if (!res.ok) throw new Error();
+      setServices(prev =>
+        prev.map(s => (selectedToMoveIds.includes(s.id) ? { ...s, category: moveTargetCategory } : s))
+      );
+      setMoveTargetCategory(null);
+      setSelectedToMoveIds([]);
+    } catch {
+      alert("Error al mover los servicios");
+    } finally {
+      setMovingServices(false);
+    }
+  };
+
+  const handleSingleMoveService = async () => {
+    if (!movingSingleService || !singleMoveDest.trim()) return;
+    const targetCat = singleMoveDest.trim();
+    if (targetCat === movingSingleService.category) {
+      setMovingSingleService(null);
+      return;
+    }
+    setMovingServices(true);
+    try {
+      const res = await fetchAPI(`/api/data/services/${movingSingleService.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ category: targetCat }),
+      });
+      if (!res.ok) throw new Error();
+      setServices(prev =>
+        prev.map(s => (s.id === movingSingleService.id ? { ...s, category: targetCat } : s))
+      );
+      if (!allCategories.includes(targetCat)) {
+        await persistCategories([...allCategories, targetCat]);
+      }
+      setMovingSingleService(null);
+    } catch {
+      alert("Error al mover el servicio");
+    } finally {
+      setMovingServices(false);
+    }
   };
 
   const openEditService = (service: Service) => {
@@ -433,6 +596,10 @@ export default function Servicios() {
     return acc;
   }, {} as Record<string, typeof services>);
 
+  const visibleCategories = activeCategory === "Todas"
+    ? allCategories.filter(cat => !search.trim() || (grouped[cat] && grouped[cat].length > 0))
+    : [activeCategory];
+
   // Calculate top service
   let topServiceId = "";
   let maxRev = -1;
@@ -449,11 +616,17 @@ export default function Servicios() {
   return (
     <AdminLayout
       title="Servicios"
-      subtitle={`${services.length} activos · 0 pausados`}
+      subtitle={`${services.length} activos · ${allCategories.length} categorías`}
       actions={
-        <button onClick={handleNewService} className="flex items-center gap-2 bg-primary/20 text-primary text-xs font-semibold px-4 py-2 rounded-full hover:bg-primary/30 transition-colors">
-          <Plus size={13} />
-          Nuevo servicio
+        <button
+          onClick={() => {
+            setNewCategoryName("");
+            setShowNewCategoryModal(true);
+          }}
+          className="flex items-center gap-2 bg-primary/20 text-primary text-xs font-semibold px-4 py-2 rounded-full hover:bg-primary/30 transition-colors"
+        >
+          <FolderPlus size={14} />
+          Nueva categoría
         </button>
       }
     >
@@ -510,12 +683,12 @@ export default function Servicios() {
         </div>
       </div>
 
-      {/* Categorías */}
-      <div className="flex items-center gap-4 mb-6">
-        <span className="text-[10px] uppercase text-muted-foreground tracking-widest font-semibold">Categoría</span>
-        <div className="flex gap-2">
+      {/* Categorías y Buscador */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[10px] uppercase text-muted-foreground tracking-widest font-semibold mr-1">Categoría</span>
           {dynamicCategories.map(cat => {
-            const count = cat === "Todas" ? services.length : grouped[cat]?.length || 0;
+            const count = cat === "Todas" ? services.length : services.filter(s => s.category === cat).length;
             return (
               <button
                 key={cat}
@@ -531,108 +704,491 @@ export default function Servicios() {
             );
           })}
         </div>
+        <div className="relative w-full md:w-64">
+          <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+          <input
+            type="text"
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            placeholder="Buscar servicio..."
+            className="w-full bg-card border border-border rounded-full pl-8 pr-3 py-1.5 text-xs text-foreground focus:outline-none focus:border-primary"
+          />
+        </div>
       </div>
 
-      {/* Listado de Servicios */}
+      {/* Listado de Servicios agrupado por Categoría */}
       {loading ? (
         <div className="py-16 text-center text-sm text-muted-foreground">Cargando servicios...</div>
-      ) : Object.keys(grouped).length === 0 ? (
-        <div className="py-16 text-center text-sm text-muted-foreground">No se encontraron servicios</div>
+      ) : visibleCategories.length === 0 ? (
+        <div className="py-16 text-center text-sm text-muted-foreground">
+          No se encontraron categorías ni servicios
+        </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-          {filtered.map((service, i) => {
-            const Icon = CATEGORY_ICONS[service.category] || CATEGORY_ICONS.default;
-            const stats = reports?.serviceStats[service.id] || { revenue: 0, sales: 0 };
-            
+        <div className="space-y-6">
+          {visibleCategories.map(cat => {
+            const catServices = grouped[cat] || [];
+            const CatIcon = CATEGORY_ICONS[cat] || CATEGORY_ICONS.default;
             return (
-              <motion.div
-                key={service.id}
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: i * 0.05 }}
-                className="bg-card border border-border/50 rounded-xl overflow-hidden flex flex-col"
-              >
-                {/* Header Color Block */}
-                {service.imageUrl ? (
-                  <div className="h-32 bg-cover bg-center border-b border-border/50" style={{ backgroundImage: `url(${service.imageUrl})` }} />
-                ) : (
-                  <div className="h-32 bg-gradient-to-br from-primary/80 to-primary/40 flex items-center justify-center">
-                    <Icon size={24} className="text-white/80" />
-                  </div>
-                )}
-                
-                {/* Content */}
-                <div className="p-5 flex flex-col flex-1">
-                  <div className="flex items-center gap-2 mb-2">
-                    <div className="w-2 h-2 rounded-full bg-primary" />
-                    <h4 className="text-sm font-bold text-foreground">{service.name}</h4>
-                  </div>
-                  <p className="text-xs text-muted-foreground mb-3">
-                    {service.duration} min · ${service.price.toLocaleString("es-AR")} · {service.category}
-                  </p>
-
-                  {/* Resumen de Insumos Cargados y Rentabilidad de acuerdo a los gastos */}
-                  {(() => {
-                    const linkedRecipes = serviceProducts.filter(sp => sp.serviceId === service.id);
-                    const insumosCost = linkedRecipes.reduce((sum, sp) => {
-                      const prod = products.find(p => p.id === sp.productId);
-                      return sum + ((prod?.price || 0) * (sp.amount || 0));
-                    }, 0);
-                    const netProfit = service.price - insumosCost;
-                    const margin = service.price > 0 ? Math.round((netProfit / service.price) * 100) : 0;
-
-                    return (
-                      <div className="mb-4 p-2.5 rounded-lg bg-accent/10 border border-border/50 text-[11px] space-y-1">
-                        <div className="flex items-center justify-between text-muted-foreground">
-                          <span>📦 Insumos cargados:</span>
-                          <span className="font-medium text-foreground">
-                            {linkedRecipes.length > 0 ? `${linkedRecipes.length} prod. ($${insumosCost.toLocaleString("es-AR")})` : "0 (sin costo)"}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between font-semibold">
-                          <span className="text-muted-foreground">Rentabilidad estimada:</span>
-                          <span className={netProfit >= 0 ? "text-emerald-500 font-bold" : "text-rose-500 font-bold"}>
-                            ${netProfit.toLocaleString("es-AR")} ({margin}%)
-                          </span>
-                        </div>
+              <div key={cat} className="bg-card/40 border border-border/60 rounded-2xl p-4 sm:p-5">
+                {/* Encabezado de la categoría */}
+                <div className="flex flex-wrap items-center justify-between gap-3 pb-4 mb-4 border-b border-border/40">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-lg bg-primary/15 border border-primary/25 flex items-center justify-center text-primary">
+                      <CatIcon size={15} />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-sm font-bold text-foreground">{cat}</h3>
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-muted text-muted-foreground">
+                          {catServices.length} {catServices.length === 1 ? "servicio" : "servicios"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenamingCategory(cat);
+                            setRenameCategoryValue(cat);
+                          }}
+                          className="text-muted-foreground hover:text-primary p-1 rounded transition-colors"
+                          title="Renombrar categoría"
+                        >
+                          <Edit2 size={11} />
+                        </button>
+                        {services.filter(s => s.category === cat).length === 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteEmptyCategory(cat)}
+                            className="text-muted-foreground hover:text-red-400 p-1 rounded transition-colors"
+                            title="Eliminar categoría vacía"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        )}
                       </div>
-                    );
-                  })()}
-                  
-                  {/* Stats */}
-                  <div className="flex items-center justify-between mt-auto pt-4 border-t border-border/40">
-                    <div className="flex flex-col">
-                      <span className="text-[9px] uppercase text-muted-foreground tracking-wider mb-1">30D · Facturación</span>
-                      <span className="text-sm font-semibold text-foreground">
-                        {stats.revenue > 0 ? `$ ${stats.revenue.toLocaleString("es-AR")}` : "—"}
-                      </span>
-                    </div>
-                    <div className="flex flex-col text-right">
-                      <span className="text-[9px] uppercase text-muted-foreground tracking-wider mb-1">Ventas</span>
-                      <span className="text-sm font-semibold text-foreground">
-                        {stats.sales}
-                      </span>
                     </div>
                   </div>
 
-                  {/* Actions */}
-                  <div className="flex items-center gap-2 mt-5">
-                    <button onClick={() => openEditService(service)} className="flex-1 flex items-center justify-center gap-2 bg-background border border-border/50 hover:bg-accent/5 transition-colors py-2 rounded-lg text-xs font-semibold text-foreground">
-                      <Edit2 size={12} /> Editar
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openMoveIntoCategory(cat)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-border bg-background/80 hover:border-primary/40 hover:text-primary text-xs font-medium text-muted-foreground transition-colors"
+                    >
+                      <ArrowRightLeft size={12} />
+                      Mover servicios aquí
                     </button>
-                    <button onClick={() => handleDelete(service.id)} className="flex items-center justify-center gap-2 bg-background border border-border/50 hover:bg-red-500/10 hover:text-red-400 hover:border-red-500/20 transition-colors px-4 py-2 rounded-lg text-xs font-semibold text-muted-foreground">
-                      <Trash2 size={12} />
+                    <button
+                      type="button"
+                      onClick={() => handleNewServiceInCategory(cat)}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition-colors"
+                    >
+                      <Plus size={13} />
+                      Agregar servicio
                     </button>
                   </div>
                 </div>
-              </motion.div>
+
+                {catServices.length === 0 ? (
+                  <div className="py-8 text-center border border-dashed border-border/60 rounded-xl bg-background/30">
+                    <p className="text-xs text-muted-foreground mb-3">
+                      Todavía no hay servicios en <strong className="text-foreground">{cat}</strong>.
+                    </p>
+                    <div className="flex flex-wrap justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleNewServiceInCategory(cat)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-primary/15 text-primary hover:bg-primary/25 text-xs font-semibold transition-colors"
+                      >
+                        <Plus size={12} /> Crear nuevo servicio
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openMoveIntoCategory(cat)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border border-border bg-card hover:border-primary/40 text-xs font-medium text-foreground transition-colors"
+                      >
+                        <ArrowRightLeft size={12} /> Traer servicios existentes
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+                    {catServices.map((service, i) => {
+                      const Icon = CATEGORY_ICONS[service.category] || CATEGORY_ICONS.default;
+                      const stats = reports?.serviceStats[service.id] || { revenue: 0, sales: 0 };
+
+                      return (
+                        <motion.div
+                          key={service.id}
+                          initial={{ opacity: 0, y: 10 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{ delay: i * 0.03 }}
+                          className="bg-card border border-border/50 rounded-xl overflow-hidden flex flex-col"
+                        >
+                          {/* Header Color Block */}
+                          {service.imageUrl ? (
+                            <div className="h-32 bg-cover bg-center border-b border-border/50" style={{ backgroundImage: `url(${service.imageUrl})` }} />
+                          ) : (
+                            <div className="h-32 bg-gradient-to-br from-primary/80 to-primary/40 flex items-center justify-center">
+                              <Icon size={24} className="text-white/80" />
+                            </div>
+                          )}
+
+                          {/* Content */}
+                          <div className="p-5 flex flex-col flex-1">
+                            <div className="flex items-center gap-2 mb-2">
+                              <div className="w-2 h-2 rounded-full bg-primary" />
+                              <h4 className="text-sm font-bold text-foreground">{service.name}</h4>
+                            </div>
+                            <p className="text-xs text-muted-foreground mb-3">
+                              {service.duration} min · ${service.price.toLocaleString("es-AR")} · {service.category}
+                            </p>
+
+                            {/* Resumen de Insumos Cargados y Rentabilidad */}
+                            {(() => {
+                              const linkedRecipes = serviceProducts.filter(sp => sp.serviceId === service.id);
+                              const insumosCost = linkedRecipes.reduce((sum, sp) => {
+                                const prod = products.find(p => p.id === sp.productId);
+                                return sum + ((prod?.price || 0) * (sp.amount || 0));
+                              }, 0);
+                              const netProfit = service.price - insumosCost;
+                              const margin = service.price > 0 ? Math.round((netProfit / service.price) * 100) : 0;
+
+                              return (
+                                <div className="mb-4 p-2.5 rounded-lg bg-accent/10 border border-border/50 text-[11px] space-y-1">
+                                  <div className="flex items-center justify-between text-muted-foreground">
+                                    <span>📦 Insumos cargados:</span>
+                                    <span className="font-medium text-foreground">
+                                      {linkedRecipes.length > 0 ? `${linkedRecipes.length} prod. ($${insumosCost.toLocaleString("es-AR")})` : "0 (sin costo)"}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-between font-semibold">
+                                    <span className="text-muted-foreground">Rentabilidad estimada:</span>
+                                    <span className={netProfit >= 0 ? "text-emerald-500 font-bold" : "text-rose-500 font-bold"}>
+                                      ${netProfit.toLocaleString("es-AR")} ({margin}%)
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+
+                            {/* Stats */}
+                            <div className="flex items-center justify-between mt-auto pt-4 border-t border-border/40">
+                              <div className="flex flex-col">
+                                <span className="text-[9px] uppercase text-muted-foreground tracking-wider mb-1">30D · Facturación</span>
+                                <span className="text-sm font-semibold text-foreground">
+                                  {stats.revenue > 0 ? `$ ${stats.revenue.toLocaleString("es-AR")}` : "—"}
+                                </span>
+                              </div>
+                              <div className="flex flex-col text-right">
+                                <span className="text-[9px] uppercase text-muted-foreground tracking-wider mb-1">Ventas</span>
+                                <span className="text-sm font-semibold text-foreground">
+                                  {stats.sales}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Actions */}
+                            <div className="flex items-center gap-2 mt-5">
+                              <button onClick={() => openEditService(service)} className="flex-1 flex items-center justify-center gap-1.5 bg-background border border-border/50 hover:bg-accent/5 transition-colors py-2 rounded-lg text-xs font-semibold text-foreground">
+                                <Edit2 size={12} /> Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMovingSingleService(service);
+                                  setSingleMoveDest(allCategories.find(c => c !== service.category) || service.category);
+                                }}
+                                className="flex items-center justify-center gap-1.5 bg-background border border-border/50 hover:border-primary/40 hover:text-primary transition-colors px-3 py-2 rounded-lg text-xs font-semibold text-muted-foreground"
+                                title="Mover a otra categoría"
+                              >
+                                <ArrowRightLeft size={12} /> Mover
+                              </button>
+                              <button onClick={() => handleDelete(service.id)} className="flex items-center justify-center gap-2 bg-background border border-border/50 hover:bg-red-500/10 hover:text-red-400 hover:border-red-500/20 transition-colors px-3 py-2 rounded-lg text-xs font-semibold text-muted-foreground">
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        </motion.div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             );
           })}
         </div>
       )}
 
       <AnimatePresence>
-        {editing && <ServiceModal service={editing} categories={dynamicCategories.filter(c => c !== "Todas")} products={products} onClose={() => setEditing(null)} onSave={handleSaved} />}
+        {editing && <ServiceModal service={editing} categories={allCategories} products={products} onClose={() => setEditing(null)} onSave={handleSaved} />}
+      </AnimatePresence>
+
+      {/* Modal: Nueva categoría */}
+      <AnimatePresence>
+        {showNewCategoryModal && (
+          <motion.div
+            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm"
+          >
+            <motion.div
+              initial={{ scale: 0.96, y: 8 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.96, y: 8 }}
+              className="bg-card border border-border shadow-2xl rounded-xl w-full max-w-md overflow-hidden"
+            >
+              <div className="flex items-center justify-between px-5 py-4 border-b border-border/40">
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">Nueva categoría</h3>
+                  <p className="text-[11px] text-muted-foreground">Creá una categoría para agrupar o mover servicios</p>
+                </div>
+                <button type="button" onClick={() => setShowNewCategoryModal(false)} className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground">
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="p-5 space-y-4">
+                <div>
+                  <label className="text-[9px] font-bold tracking-widest text-muted-foreground uppercase block mb-1.5">Nombre de la categoría *</label>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newCategoryName}
+                    onChange={e => setNewCategoryName(e.target.value)}
+                    onKeyDown={e => { if (e.key === "Enter") handleCreateCategory(); }}
+                    placeholder="Ej: Cejas, Pies, Uñas..."
+                    className="w-full bg-background border border-border rounded-sm px-3 py-2.5 text-xs text-foreground focus:outline-none focus:border-primary"
+                  />
+                </div>
+                <div>
+                  <span className="text-[10px] text-muted-foreground block mb-2">Sugerencias rápidas:</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {["Cejas", "Pies", "Uñas", "Pestañas", "Facial", "Depilación"].map(sug => (
+                      <button
+                        key={sug}
+                        type="button"
+                        onClick={() => setNewCategoryName(sug)}
+                        className="px-2.5 py-1 rounded-full text-[11px] border border-border bg-background hover:border-primary/50 hover:text-primary transition-colors"
+                      >
+                        {sug}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 px-5 py-3.5 border-t border-border/40">
+                <button type="button" onClick={() => setShowNewCategoryModal(false)} className="text-xs px-4 py-2 rounded-sm border border-border text-muted-foreground hover:text-foreground">
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={!newCategoryName.trim() || savingCategory}
+                  onClick={handleCreateCategory}
+                  className="text-xs font-semibold px-4 py-2 rounded-sm bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                >
+                  {savingCategory ? "Creando..." : "Crear categoría"}
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Modal: Renombrar categoría */}
+      <AnimatePresence>
+        {renamingCategory && (
+          <motion.div
+            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm"
+          >
+            <motion.div
+              initial={{ scale: 0.96, y: 8 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.96, y: 8 }}
+              className="bg-card border border-border shadow-2xl rounded-xl w-full max-w-sm overflow-hidden"
+            >
+              <div className="flex items-center justify-between px-5 py-4 border-b border-border/40">
+                <h3 className="text-sm font-semibold text-foreground">Renombrar categoría</h3>
+                <button type="button" onClick={() => setRenamingCategory(null)} className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground">
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="p-5">
+                <label className="text-[9px] font-bold tracking-widest text-muted-foreground uppercase block mb-1.5">Nuevo nombre</label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={renameCategoryValue}
+                  onChange={e => setRenameCategoryValue(e.target.value)}
+                  onKeyDown={e => { if (e.key === "Enter") handleRenameCategory(); }}
+                  className="w-full bg-background border border-border rounded-sm px-3 py-2.5 text-xs text-foreground focus:outline-none focus:border-primary"
+                />
+              </div>
+              <div className="flex justify-end gap-2 px-5 py-3.5 border-t border-border/40">
+                <button type="button" onClick={() => setRenamingCategory(null)} className="text-xs px-4 py-2 rounded-sm border border-border text-muted-foreground">
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={!renameCategoryValue.trim() || savingCategory}
+                  onClick={handleRenameCategory}
+                  className="text-xs font-semibold px-4 py-2 rounded-sm bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                >
+                  {savingCategory ? "Guardando..." : "Guardar"}
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Modal: Mover múltiples servicios hacia una categoría */}
+      <AnimatePresence>
+        {moveTargetCategory && (
+          <motion.div
+            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm"
+          >
+            <motion.div
+              initial={{ scale: 0.96, y: 8 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.96, y: 8 }}
+              className="bg-card border border-border shadow-2xl rounded-xl w-full max-w-lg max-h-[85vh] flex flex-col overflow-hidden"
+            >
+              <div className="flex items-center justify-between px-5 py-4 border-b border-border/40 shrink-0">
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">Mover servicios a &quot;{moveTargetCategory}&quot;</h3>
+                  <p className="text-[11px] text-muted-foreground">Seleccioná los servicios cargados que querés pasar a esta categoría</p>
+                </div>
+                <button type="button" onClick={() => setMoveTargetCategory(null)} className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground">
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="p-4 border-b border-border/40 shrink-0">
+                <div className="relative">
+                  <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                  <input
+                    type="text"
+                    value={moveSearch}
+                    onChange={e => setMoveSearch(e.target.value)}
+                    placeholder="Buscar por nombre o categoría actual..."
+                    className="w-full bg-background border border-border rounded-sm pl-8 pr-3 py-2 text-xs text-foreground focus:outline-none focus:border-primary"
+                  />
+                </div>
+              </div>
+              <div className="p-4 overflow-y-auto flex-1 space-y-2">
+                {(() => {
+                  const candidates = services.filter(s => {
+                    if (s.category === moveTargetCategory) return false;
+                    if (!moveSearch.trim()) return true;
+                    const q = moveSearch.toLowerCase();
+                    return s.name.toLowerCase().includes(q) || s.category.toLowerCase().includes(q);
+                  });
+                  if (candidates.length === 0) {
+                    return (
+                      <p className="text-xs text-muted-foreground text-center py-8">
+                        No hay otros servicios disponibles para mover.
+                      </p>
+                    );
+                  }
+                  return candidates.map(s => {
+                    const checked = selectedToMoveIds.includes(s.id);
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedToMoveIds(prev =>
+                            prev.includes(s.id) ? prev.filter(id => id !== s.id) : [...prev, s.id]
+                          );
+                        }}
+                        className={`w-full flex items-center justify-between p-3 rounded-lg border text-left transition-colors ${
+                          checked ? "border-primary bg-primary/10" : "border-border/60 bg-background hover:border-primary/40"
+                        }`}
+                      >
+                        <div className="min-w-0 pr-3">
+                          <p className="text-xs font-semibold text-foreground truncate">{s.name}</p>
+                          <p className="text-[10px] text-muted-foreground mt-0.5">
+                            Categoría actual: <strong>{s.category}</strong> · ${s.price.toLocaleString("es-AR")}
+                          </p>
+                        </div>
+                        <div className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 ${
+                          checked ? "bg-primary border-primary text-primary-foreground" : "border-muted-foreground/40"
+                        }`}>
+                          {checked && <Check size={12} />}
+                        </div>
+                      </button>
+                    );
+                  });
+                })()}
+              </div>
+              <div className="flex items-center justify-between gap-2 px-5 py-3.5 border-t border-border/40 shrink-0">
+                <span className="text-[11px] text-muted-foreground">
+                  {selectedToMoveIds.length} seleccionado(s)
+                </span>
+                <div className="flex gap-2">
+                  <button type="button" onClick={() => setMoveTargetCategory(null)} className="text-xs px-4 py-2 rounded-sm border border-border text-muted-foreground">
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedToMoveIds.length === 0 || movingServices}
+                    onClick={handleBulkMoveServices}
+                    className="text-xs font-semibold px-4 py-2 rounded-sm bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                  >
+                    {movingServices ? "Moviendo..." : "Mover seleccionados"}
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Modal: Mover un servicio individual */}
+      <AnimatePresence>
+        {movingSingleService && (
+          <motion.div
+            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm"
+          >
+            <motion.div
+              initial={{ scale: 0.96, y: 8 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.96, y: 8 }}
+              className="bg-card border border-border shadow-2xl rounded-xl w-full max-w-sm overflow-hidden"
+            >
+              <div className="flex items-center justify-between px-5 py-4 border-b border-border/40">
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">Mover servicio</h3>
+                  <p className="text-[11px] text-muted-foreground truncate max-w-[240px]">{movingSingleService.name}</p>
+                </div>
+                <button type="button" onClick={() => setMovingSingleService(null)} className="p-1.5 rounded-lg text-muted-foreground hover:text-foreground">
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="p-5 space-y-3">
+                <p className="text-[11px] text-muted-foreground">
+                  Categoría actual: <strong className="text-foreground">{movingSingleService.category}</strong>
+                </p>
+                <div>
+                  <label className="text-[9px] font-bold tracking-widest text-muted-foreground uppercase block mb-1.5">Mover a categoría *</label>
+                  <select
+                    value={singleMoveDest}
+                    onChange={e => setSingleMoveDest(e.target.value)}
+                    className="w-full bg-background border border-border rounded-sm px-3 py-2.5 text-xs text-foreground focus:outline-none focus:border-primary"
+                  >
+                    {allCategories.map(c => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 px-5 py-3.5 border-t border-border/40">
+                <button type="button" onClick={() => setMovingSingleService(null)} className="text-xs px-4 py-2 rounded-sm border border-border text-muted-foreground">
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={!singleMoveDest || singleMoveDest === movingSingleService.category || movingServices}
+                  onClick={handleSingleMoveService}
+                  className="text-xs font-semibold px-4 py-2 rounded-sm bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                >
+                  {movingServices ? "Moviendo..." : "Mover"}
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
       </AnimatePresence>
     </AdminLayout>
   );

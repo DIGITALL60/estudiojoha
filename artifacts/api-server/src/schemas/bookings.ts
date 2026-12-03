@@ -19,6 +19,7 @@ export const createBookingSchema = z.object({
       price: z.number().optional(),
       notes: z.string().optional().nullable(),
       voucherCode: z.string().optional().nullable(),
+      paymentMethod: z.string().optional().nullable(),
     }),
   }),
 });

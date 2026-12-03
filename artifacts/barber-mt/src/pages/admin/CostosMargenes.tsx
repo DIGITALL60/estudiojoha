@@ -16,6 +16,7 @@ interface ServiceItem {
   duration?: number;
   cod?: string | null;
   imageUrl?: string | null;
+  laborCost?: number | null;
   recipes?: { productId: string; amount: number }[];
 }
 
@@ -51,9 +52,10 @@ interface RankedItem {
   category: string;
   salePrice: number;
   cost: number;
+  laborCost: number;
   costSource: "receta" | "manual" | "estimado";
   recipes?: { productId: string; amount: number }[];
-  profit: number; // salePrice - cost
+  profit: number; // salePrice - cost - laborCost
   marginPercent: number; // (profit / salePrice) * 100
   volume: number; // times sold / booked
   totalRevenue: number;
@@ -83,6 +85,7 @@ export default function CostosMargenes() {
   const [serviceProducts, setServiceProducts] = useState<ServiceProductLink[]>([]);
   const [appointments, setAppointments] = useState<AppointmentItem[]>([]);
   const [customCosts, setCustomCosts] = useState<Record<string, number>>({});
+  const [laborCosts, setLaborCosts] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
 
   const [activeTab, setActiveTab] = useState<"Todos" | "Servicios" | "Productos" | "Cursos">("Todos");
@@ -93,6 +96,7 @@ export default function CostosMargenes() {
   // Cost edit modal
   const [editingItem, setEditingItem] = useState<RankedItem | null>(null);
   const [tempCost, setTempCost] = useState<number>(0);
+  const [tempLaborCost, setTempLaborCost] = useState<number>(0);
   const [editingRecipes, setEditingRecipes] = useState<{ productId: string; amount: number }[]>([]);
   const [showRecipeConnector, setShowRecipeConnector] = useState(false);
   const [useManualCost, setUseManualCost] = useState(false);
@@ -101,22 +105,34 @@ export default function CostosMargenes() {
   const loadData = async () => {
     setLoading(true);
     try {
-      const [svcRes, prodRes, spRes, appRes] = await Promise.all([
+      const [svcRes, prodRes, spRes, appRes, settingsRes] = await Promise.all([
         fetchAPI("/api/data/services").then(r => r.json()).catch(() => []),
         fetchAPI("/api/data/products").then(r => r.json()).catch(() => []),
         fetchAPI("/api/data/service-products").then(r => r.json()).catch(() => []),
         fetchAPI("/api/data/appointments").then(r => r.json()).catch(() => []),
+        fetchAPI("/api/data/settings").then(r => r.json()).catch(() => ({})),
       ]);
       setServices(Array.isArray(svcRes) ? svcRes : []);
       setProducts(Array.isArray(prodRes) ? prodRes : []);
       setServiceProducts(Array.isArray(spRes) ? spRes : []);
       setAppointments(Array.isArray(appRes) ? appRes.filter((a: any) => a.status === "completado") : []);
 
-      // Load saved custom costs from localStorage if any
-      const savedCosts = localStorage.getItem("estudiojoha_custom_costs");
-      if (savedCosts) {
-        setCustomCosts(JSON.parse(savedCosts));
-      }
+      // Load saved custom & labor costs (server settings merged with localStorage fallback)
+      let parsedCustom: Record<string, number> = {};
+      try {
+        const localCustom = localStorage.getItem("estudiojoha_custom_costs");
+        if (localCustom) parsedCustom = { ...parsedCustom, ...JSON.parse(localCustom) };
+        if (settingsRes?.costos_custom_costs) parsedCustom = { ...parsedCustom, ...JSON.parse(settingsRes.costos_custom_costs) };
+      } catch {}
+      setCustomCosts(parsedCustom);
+
+      let parsedLabor: Record<string, number> = {};
+      try {
+        const localLabor = localStorage.getItem("estudiojoha_labor_costs");
+        if (localLabor) parsedLabor = { ...parsedLabor, ...JSON.parse(localLabor) };
+        if (settingsRes?.costos_labor_costs) parsedLabor = { ...parsedLabor, ...JSON.parse(settingsRes.costos_labor_costs) };
+      } catch {}
+      setLaborCosts(parsedLabor);
     } catch (err) {
       console.error(err);
     } finally {
@@ -159,7 +175,8 @@ export default function CostosMargenes() {
         }
       }
 
-      const profit = Math.max(0, s.price - cost);
+      const laborCost = Number(s.laborCost ?? laborCosts[s.id] ?? 0) || 0;
+      const profit = Math.max(0, s.price - cost - laborCost);
       const marginPercent = s.price > 0 ? (profit / s.price) * 100 : 0;
       const totalRevenue = vol * s.price;
       const totalProfit = vol * profit;
@@ -171,6 +188,7 @@ export default function CostosMargenes() {
         category: s.category || "General",
         salePrice: s.price,
         cost,
+        laborCost,
         costSource,
         recipes: effectiveRecipes,
         profit,
@@ -193,8 +211,9 @@ export default function CostosMargenes() {
           costSource = p.cost !== undefined ? "receta" : "estimado";
         }
 
+        const laborCost = Number(laborCosts[p.id] ?? 0) || 0;
         const vol = Math.max(1, Math.round(p.stock > 0 ? 5 : 2)); // Estimate or tracked sales
-        const profit = Math.max(0, p.price - cost);
+        const profit = Math.max(0, p.price - cost - laborCost);
         const marginPercent = p.price > 0 ? (profit / p.price) * 100 : 0;
         const totalRevenue = vol * p.price;
         const totalProfit = vol * profit;
@@ -206,6 +225,7 @@ export default function CostosMargenes() {
           category: "Venta Shop",
           salePrice: p.price,
           cost,
+          laborCost,
           costSource,
           profit,
           marginPercent,
@@ -219,7 +239,8 @@ export default function CostosMargenes() {
     DEFAULT_COURSES.forEach(c => {
       const hasCustom = customCosts[c.id] !== undefined;
       const cost = hasCustom ? customCosts[c.id] : c.cost;
-      const profit = Math.max(0, c.price - cost);
+      const laborCost = Number(laborCosts[c.id] ?? 0) || 0;
+      const profit = Math.max(0, c.price - cost - laborCost);
       const marginPercent = c.price > 0 ? (profit / c.price) * 100 : 0;
       const totalRevenue = c.volume * c.price;
       const totalProfit = c.volume * profit;
@@ -231,6 +252,7 @@ export default function CostosMargenes() {
         category: c.category,
         salePrice: c.price,
         cost,
+        laborCost,
         costSource: hasCustom ? "manual" : "estimado",
         profit,
         marginPercent,
@@ -241,7 +263,7 @@ export default function CostosMargenes() {
     });
 
     return list;
-  }, [services, products, serviceProducts, appointments, customCosts, prodMap]);
+  }, [services, products, serviceProducts, appointments, customCosts, laborCosts, prodMap]);
 
   // Filter & sort
   const filteredItems = useMemo(() => {
@@ -292,6 +314,7 @@ export default function CostosMargenes() {
     const initialRecipes = item.recipes ? item.recipes.map(r => ({ ...r })) : [];
     setEditingItem(item);
     setTempCost(item.cost);
+    setTempLaborCost(item.laborCost || 0);
     setUseManualCost(item.costSource === "manual" && !expandRecipes);
     if (expandRecipes && initialRecipes.length === 0 && products.length > 0) {
       const firstInsumo = products.find(p => p.category === "Insumos") || products[0];
@@ -338,7 +361,12 @@ export default function CostosMargenes() {
   const handleSaveCost = async () => {
     if (!editingItem) return;
 
-    // If it's a Service and recipes were connected/edited (not overridden manually), persist to service_products in DB
+    const cleanLaborCost = Math.max(0, Number(tempLaborCost) || 0);
+    const updatedLabor = { ...laborCosts, [editingItem.id]: cleanLaborCost };
+    setLaborCosts(updatedLabor);
+    localStorage.setItem("estudiojoha_labor_costs", JSON.stringify(updatedLabor));
+
+    // If it's a Service and recipes were connected/edited (not overridden manually), persist to service_products & service.laborCost in DB
     if (editingItem.type === "Servicio" && showRecipeConnector && !useManualCost) {
       const svc = services.find(s => s.id === editingItem.id);
       if (svc) {
@@ -355,22 +383,35 @@ export default function CostosMargenes() {
               price: svc.price,
               cod: svc.cod ?? null,
               imageUrl: svc.imageUrl ?? null,
+              laborCost: cleanLaborCost,
               recipes: validRecipes,
             }),
           });
           if (!res.ok) throw new Error("Failed to sync service recipes");
 
+          setServices(prev => prev.map(s => (s.id === svc.id ? { ...s, laborCost: cleanLaborCost } : s)));
           setServiceProducts(prev => [
             ...prev.filter(sp => sp.serviceId !== svc.id),
             ...validRecipes.map(r => ({ serviceId: svc.id, productId: r.productId, amount: Number(r.amount) })),
           ]);
 
+          let nextCustom = customCosts;
           if (customCosts[svc.id] !== undefined) {
-            const nextCustom = { ...customCosts };
+            nextCustom = { ...customCosts };
             delete nextCustom[svc.id];
             setCustomCosts(nextCustom);
             localStorage.setItem("estudiojoha_custom_costs", JSON.stringify(nextCustom));
           }
+
+          await fetchAPI("/api/data/settings", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              costos_custom_costs: JSON.stringify(nextCustom),
+              costos_labor_costs: JSON.stringify(updatedLabor),
+            }),
+          }).catch(() => {});
+
           setEditingItem(null);
           return;
         } catch {
@@ -382,10 +423,39 @@ export default function CostosMargenes() {
       }
     }
 
-    const updated = { ...customCosts, [editingItem.id]: tempCost };
-    setCustomCosts(updated);
-    localStorage.setItem("estudiojoha_custom_costs", JSON.stringify(updated));
-    setEditingItem(null);
+    setSavingCost(true);
+    try {
+      if (editingItem.type === "Servicio") {
+        const svc = services.find(s => s.id === editingItem.id);
+        if (svc) {
+          const res = await fetchAPI(`/api/data/services/${svc.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ laborCost: cleanLaborCost }),
+          });
+          if (res.ok) {
+            setServices(prev => prev.map(s => (s.id === svc.id ? { ...s, laborCost: cleanLaborCost } : s)));
+          }
+        }
+      }
+
+      const updated = { ...customCosts, [editingItem.id]: tempCost };
+      setCustomCosts(updated);
+      localStorage.setItem("estudiojoha_custom_costs", JSON.stringify(updated));
+
+      await fetchAPI("/api/data/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          costos_custom_costs: JSON.stringify(updated),
+          costos_labor_costs: JSON.stringify(updatedLabor),
+        }),
+      }).catch(() => {});
+
+      setEditingItem(null);
+    } finally {
+      setSavingCost(false);
+    }
   };
 
   const handleSort = (col: "marginPercent" | "profit" | "totalProfit" | "volume") => {
@@ -558,6 +628,9 @@ export default function CostosMargenes() {
                 <th className="px-4 py-3 text-[10px] font-bold tracking-[0.15em] uppercase text-muted-foreground text-right">
                   Costo Insumos / Compra
                 </th>
+                <th className="px-4 py-3 text-[10px] font-bold tracking-[0.15em] uppercase text-muted-foreground text-right">
+                  Mano de Obra / Prof.
+                </th>
                 <th className="px-4 py-3 text-right">
                   <button
                     onClick={() => handleSort("profit")}
@@ -600,7 +673,7 @@ export default function CostosMargenes() {
             <tbody className="divide-y divide-border/20">
               {filteredItems.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="text-center py-10 text-xs text-muted-foreground">
+                  <td colSpan={10} className="text-center py-10 text-xs text-muted-foreground">
                     No se encontraron conceptos para mostrar con los filtros seleccionados.
                   </td>
                 </tr>
@@ -721,6 +794,21 @@ export default function CostosMargenes() {
                         </div>
                       </td>
 
+                      {/* Labor Cost */}
+                      <td className="px-4 py-3.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => openEditCostModal(item, false)}
+                          title="Editar costo mano de obra / profesional"
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+                        >
+                          <span className={item.laborCost > 0 ? "text-foreground font-semibold" : "text-muted-foreground/70"}>
+                            ${item.laborCost.toLocaleString("es-AR")}
+                          </span>
+                          <Edit3 size={11} className="opacity-70" />
+                        </button>
+                      </td>
+
                       {/* Profit */}
                       <td className="px-4 py-3.5 text-right font-bold text-xs text-foreground">
                         +${item.profit.toLocaleString("es-AR")}
@@ -789,8 +877,8 @@ export default function CostosMargenes() {
         <div>
           <p className="font-semibold text-foreground mb-0.5">¿Cómo se calcula el margen de ganancia?</p>
           <p>
-            El <strong>Margen (%)</strong> representa el porcentaje del precio que queda libre de costos directos de insumos:{" "}
-            <code>(Precio de Venta - Costo de Insumos) ÷ Precio de Venta × 100</code>. Podés hacer clic en el lápiz al lado de cualquier costo para simular cómo impactaría un aumento de insumos o ajustar el valor exacto de tus recetas.
+            El <strong>Margen (%)</strong> representa el porcentaje del precio que queda libre de costos directos:{" "}
+            <code>(Precio de Venta - Costo de Insumos - Costo Mano de Obra) ÷ Precio de Venta × 100</code>. Podés hacer clic en el lápiz al lado de cualquier costo para simular cómo impactaría un aumento de insumos, mano de obra o ajustar el valor exacto de tus recetas.
           </p>
         </div>
       </div>
@@ -872,6 +960,21 @@ export default function CostosMargenes() {
                       <Plus size={14} />
                     </button>
                   </div>
+                </div>
+
+                <div>
+                  <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block mb-1">
+                    Costo Mano de Obra / Costo Profesional ($)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={tempLaborCost}
+                    onChange={e => setTempLaborCost(Math.max(0, Number(e.target.value) || 0))}
+                    placeholder="0"
+                    className="w-full bg-background border border-border rounded-sm px-3 py-2 text-sm text-foreground font-semibold focus:border-primary focus:outline-none"
+                  />
                 </div>
 
                 {/* Connected supplies / recipe selector */}
@@ -975,16 +1078,22 @@ export default function CostosMargenes() {
                 {/* Live simulation */}
                 <div className="bg-muted/30 border border-border/40 rounded p-3 text-xs space-y-1">
                   <div className="flex justify-between">
+                    <span className="text-muted-foreground">Costo Total (Insumos + Mano de obra):</span>
+                    <strong className="text-foreground">
+                      ${(tempCost + tempLaborCost).toLocaleString("es-AR")}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between">
                     <span className="text-muted-foreground">Ganancia Neta resultante:</span>
                     <strong className="text-foreground">
-                      ${Math.max(0, editingItem.salePrice - tempCost).toLocaleString("es-AR")}
+                      ${Math.max(0, editingItem.salePrice - tempCost - tempLaborCost).toLocaleString("es-AR")}
                     </strong>
                   </div>
                   <div className="flex justify-between">
                     <span className="text-muted-foreground">Margen de Rentabilidad:</span>
                     <strong className="text-emerald-500">
                       {editingItem.salePrice > 0
-                        ? (((editingItem.salePrice - tempCost) / editingItem.salePrice) * 100).toFixed(1)
+                        ? (((editingItem.salePrice - tempCost - tempLaborCost) / editingItem.salePrice) * 100).toFixed(1)
                         : 0}
                       %
                     </strong>

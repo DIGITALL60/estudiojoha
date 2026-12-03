@@ -176,7 +176,7 @@ router.get("/reports/services-30d", async (req, res) => {
 
 router.post("/services", requireAuth, async (req, res) => {
   try {
-    const { name, category, duration, price, cod, recipes, imageUrl } = req.body;
+    const { name, category, duration, price, cod, recipes, imageUrl, laborCost } = req.body;
     if (!name || !category) return res.status(400).json({ error: "Name and category required" });
     const id = randomUUID();
     await db.insert(services).values({
@@ -185,6 +185,7 @@ router.post("/services", requireAuth, async (req, res) => {
       price: Number(price),
       cod,
       imageUrl,
+      laborCost: laborCost !== undefined ? Number(laborCost) : 0,
     });
     
     // Handle recipes
@@ -206,13 +207,37 @@ router.post("/services", requireAuth, async (req, res) => {
   }
 });
 
+router.patch("/services/move-category", requireAuth, async (req, res) => {
+  try {
+    const { serviceIds, category } = req.body as { serviceIds?: string[]; category?: string };
+    if (!Array.isArray(serviceIds) || serviceIds.length === 0 || !category?.trim()) {
+      return res.status(400).json({ error: "serviceIds and category are required" });
+    }
+    const cleanCategory = category.trim();
+    await db.update(services).set({ category: cleanCategory }).where(inArray(services.id, serviceIds));
+    const updated = await db.select().from(services).where(inArray(services.id, serviceIds));
+    return res.json(updated);
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to move services" });
+  }
+});
+
 router.patch("/services/:id", requireAuth, async (req, res) => {
   try {
     const { id } = req.params as { id: string };
-    const { name, category, duration, price, cod, recipes, imageUrl } = req.body;
-    await db.update(services).set({
-      name, category, duration: Number(duration), price: Number(price), cod, imageUrl
-    }).where(eq(services.id, id));
+    const { name, category, duration, price, cod, recipes, imageUrl, laborCost } = req.body;
+    const updateData: Record<string, any> = {};
+    if (name !== undefined) updateData.name = name;
+    if (category !== undefined) updateData.category = category;
+    if (duration !== undefined) updateData.duration = Number(duration);
+    if (price !== undefined) updateData.price = Number(price);
+    if (cod !== undefined) updateData.cod = cod;
+    if (imageUrl !== undefined) updateData.imageUrl = imageUrl;
+    if (laborCost !== undefined) updateData.laborCost = Number(laborCost);
+
+    if (Object.keys(updateData).length > 0) {
+      await db.update(services).set(updateData).where(eq(services.id, id));
+    }
 
     // Only update recipes when explicitly sent (prevents accidental wipe on edit)
     if (recipes !== undefined && Array.isArray(recipes)) {

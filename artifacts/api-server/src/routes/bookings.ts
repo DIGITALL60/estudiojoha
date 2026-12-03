@@ -135,6 +135,7 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
         duration: srv.duration,
         price: Math.max(0, priceForThisService),
         status: "agendado",
+        paymentMethod: appointment.paymentMethod || null,
         notes: finalNotes || null,
         createdAt: new Date(),
       }).run();
@@ -160,6 +161,10 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
     const businessAddress = await getSetting("business_address", "Río Segundo, Córdoba");
     const whatsappEnabled = await getBoolSetting("whatsapp_notif");
 
+    const paymentLabel = appointment.paymentMethod
+      ? (appointment.paymentMethod === "Efectivo" ? "Efectivo (10% OFF aplicado)" : appointment.paymentMethod)
+      : null;
+
     // 5. Send WhatsApp Notifications (Non-blocking)
     const clientMsg =
       `¡Hola ${client.name}! 👋\n\n` +
@@ -167,8 +172,9 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
       `📅 Fecha: *${appointment.date}*\n` +
       `⏰ Hora: *${appointment.time}*\n` +
       `💅 Servicio/s: ${servicesListString}\n` +
-      `👩‍🎨 Profesional: ${professionalName}\n\n` +
-      `📍 ${businessAddress}\n\n` +
+      `👩‍🎨 Profesional: ${professionalName}\n` +
+      (paymentLabel ? `💳 Forma de pago: ${paymentLabel}\n` : "") +
+      `\n📍 ${businessAddress}\n\n` +
       `Si necesitás reprogramar, avisanos con al menos 24hs de anticipación.\n¡Gracias por elegirnos! 💜`;
 
     const profMsg =
@@ -177,14 +183,16 @@ router.post("/", validate(createBookingSchema), async (req, res) => {
       `📱 Teléfono: ${client.phone}\n` +
       `📅 Fecha: ${appointment.date}\n` +
       `⏰ Hora de inicio: ${appointment.time}\n` +
-      `💅 Servicio/s: ${servicesListString}`;
+      `💅 Servicio/s: ${servicesListString}` +
+      (paymentLabel ? `\n💳 Forma de pago: ${paymentLabel}` : "");
 
     const adminMsg =
       `🆕 *Nuevo turno reservado* (web)\n\n` +
       `👤 Cliente: ${client.name} — ${client.phone}\n` +
       `📅 Fecha: ${appointment.date} a las ${appointment.time}\n` +
       `💅 Servicio/s: ${servicesListString}\n` +
-      `👩‍🎨 A cargo de: ${professionalName}`;
+      `👩‍🎨 A cargo de: ${professionalName}` +
+      (paymentLabel ? `\n💳 Forma de pago: ${paymentLabel}` : "");
 
     const notifyAdminTurns = await getBoolSetting("notify_admin_turns");
     const notifyStaffTurns = await getBoolSetting("notify_staff_turns");

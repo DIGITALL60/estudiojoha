@@ -67,6 +67,7 @@ export const services = sqliteTable("services", {
   price: integer("price").notNull(),
   cod: text("cod"),
   imageUrl: text("image_url"),
+  laborCost: integer("labor_cost").default(0),
 });
 
 export const insertServiceSchema = createInsertSchema(services);

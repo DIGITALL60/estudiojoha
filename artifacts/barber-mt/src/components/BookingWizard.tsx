@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from "react";
-import { X, CheckCircle2, ChevronDown, MapPin, Instagram, MessageCircle, Clock, AlertCircle, Sparkles, Tag } from "lucide-react";
+import { X, CheckCircle2, ChevronDown, MapPin, Instagram, MessageCircle, Clock, AlertCircle, Sparkles, Tag, Banknote, Landmark, CreditCard, Wallet } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { fetchAPI } from "@/lib/api";
 import { DEFAULT_SERVICES } from "@/lib/defaultServices";
@@ -22,6 +22,13 @@ interface BookingWizardProps {
 
 const norm = (s: string) => s.toLowerCase().trim();
 
+const PAYMENT_OPTIONS = [
+  { id: "Efectivo", label: "Efectivo", badge: "10% OFF", icon: Banknote },
+  { id: "Transferencia", label: "Transferencia", badge: null, icon: Landmark },
+  { id: "Mercado Pago", label: "Mercado Pago", badge: null, icon: Wallet },
+  { id: "Tarjeta", label: "Tarjeta", badge: null, icon: CreditCard },
+] as const;
+
 export default function BookingWizard({ onClose, initialServiceId, publicInfo: publicInfoProp }: BookingWizardProps) {
   const [services, setServices] = useState<Service[]>(DEFAULT_SERVICES);
   const [professionals, setProfessionals] = useState<Professional[]>([]);
@@ -39,6 +46,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
   const [selectedDate, setSelectedDate] = useState<string>("");
   const [selectedTime, setSelectedTime] = useState<string>("");
   const [clientData, setClientData] = useState({ name: "", phone: "", birthday: "", notes: "" });
+  const [paymentMethod, setPaymentMethod] = useState<string>("");
 
   const [voucherCode, setVoucherCode] = useState("");
   const [voucherDiscount, setVoucherDiscount] = useState<{ type: string; value: number } | null>(null);
@@ -243,7 +251,8 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
     setUpsellBookingLoading(true);
     setUpsellBookingError("");
     try {
-      const discountedPrice = Math.round(currentUpsell.service.price * 0.95);
+      const baseUpsellPrice = Math.round(currentUpsell.service.price * 0.95);
+      const discountedPrice = paymentMethod === "Efectivo" ? Math.round(baseUpsellPrice * 0.90) : baseUpsellPrice;
       const res = await fetchAPI("/api/bookings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -256,6 +265,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
             time: currentUpsell.time,
             duration: currentUpsell.service.duration,
             price: discountedPrice,
+            paymentMethod: paymentMethod || undefined,
             notes: `UPSELL_5PCT - vinculado a turno ${firstAppointmentId}`,
           },
         }),
@@ -274,6 +284,24 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
     }
   };
 
+  const computeFinalPrice = (basePrice: number) => {
+    let total = basePrice;
+    if (altDiscountApplied) {
+      total = total - total * 0.05;
+    }
+    if (voucherStatus === "valid" && voucherDiscount) {
+      if (voucherDiscount.type === "percent") {
+        total = total - total * (voucherDiscount.value / 100);
+      } else if (voucherDiscount.type === "fixed") {
+        total = Math.max(0, total - voucherDiscount.value);
+      }
+    }
+    if (paymentMethod === "Efectivo") {
+      total = total * 0.90;
+    }
+    return Math.max(0, Math.round(total));
+  };
+
   const handleSubmit = async () => {
     if (!selectedProfessional) {
       setSubmitError("Elegí una profesional para continuar");
@@ -284,24 +312,17 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
       setSubmitError("Ingresá un teléfono válido con código de área");
       return;
     }
+    if (!paymentMethod) {
+      setSubmitError("Elegí una forma de pago para continuar");
+      return;
+    }
 
     setLoading(true);
     setSubmitError("");
     try {
-      const primaryService = selectedServices[0];
       const totalDuration = selectedServices.reduce((acc, s) => acc + s.duration, 0);
-      let totalPrice = selectedServices.reduce((acc, s) => acc + s.price, 0);
-
-      if (altDiscountApplied) {
-        totalPrice = totalPrice - totalPrice * 0.05;
-      }
-      if (voucherStatus === "valid" && voucherDiscount) {
-        if (voucherDiscount.type === "percent") {
-          totalPrice = totalPrice - totalPrice * (voucherDiscount.value / 100);
-        } else if (voucherDiscount.type === "fixed") {
-          totalPrice = Math.max(0, totalPrice - voucherDiscount.value);
-        }
-      }
+      const basePrice = selectedServices.reduce((acc, s) => acc + s.price, 0);
+      const totalPrice = computeFinalPrice(basePrice);
 
       const payload = {
         serviceId: selectedServices[0]?.id,
@@ -316,6 +337,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
         clientPhone: clientData.phone,
         clientBirthday: clientData.birthday || undefined,
         notes: clientData.notes || undefined,
+        paymentMethod,
         voucherCode: voucherStatus === "valid" ? voucherCode.toUpperCase() : undefined,
       };
 
@@ -403,18 +425,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
   const mapLink = mapsUrl(address);
 
   const originalPrice = selectedServices.reduce((acc, s) => acc + s.price, 0);
-  let finalPrice = originalPrice;
-  // Aplicar descuento de turno alternativo (5% OFF)
-  if (altDiscountApplied) {
-    finalPrice = finalPrice - (finalPrice * 0.05);
-  }
-  if (voucherStatus === "valid" && voucherDiscount) {
-    if (voucherDiscount.type === "percent") {
-      finalPrice = finalPrice - (finalPrice * (voucherDiscount.value / 100));
-    } else if (voucherDiscount.type === "fixed") {
-      finalPrice = Math.max(0, finalPrice - voucherDiscount.value);
-    }
-  }
+  const finalPrice = computeFinalPrice(originalPrice);
 
   return (
     <motion.div
@@ -455,10 +466,22 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
             </motion.p>
             <motion.p
               initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.3 }}
-              className="text-muted-foreground text-center mb-6 max-w-sm text-xs"
+              className="text-muted-foreground text-center mb-4 max-w-sm text-xs"
             >
               Tu reserva ya está registrada en la agenda del estudio.
             </motion.p>
+            {paymentMethod && (
+              <motion.div
+                initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.34 }}
+                className="mb-6 px-4 py-2 rounded-full border border-border/60 bg-card text-xs text-muted-foreground flex items-center gap-2"
+              >
+                <span>Forma de pago: <strong className="text-foreground">{paymentMethod}</strong></span>
+                {paymentMethod === "Efectivo" && (
+                  <span className="text-[10px] font-bold text-emerald-500 bg-emerald-500/10 px-2 py-0.5 rounded-full">10% OFF</span>
+                )}
+                <span>· Total: <strong className="text-foreground">${finalPrice.toLocaleString("es-AR")}</strong></span>
+              </motion.div>
+            )}
 
             {/* Confirmación de segundo turno agregado */}
             <AnimatePresence>
@@ -892,6 +915,54 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                     )}
                   </div>
 
+                  {/* Forma de pago */}
+                  <div className="flex flex-col gap-2 pt-2">
+                    <div className="flex items-center justify-between pl-1">
+                      <label className="text-xs font-medium text-muted-foreground">Forma de pago *</label>
+                      <span className="text-[10px] font-bold text-emerald-500 bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded-full">
+                        Efectivo 10% OFF
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      {PAYMENT_OPTIONS.map(opt => {
+                        const Icon = opt.icon;
+                        const isSelected = paymentMethod === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setPaymentMethod(opt.id);
+                              setSubmitError("");
+                            }}
+                            className={`p-3 rounded-xl border text-left transition-all flex items-center gap-2.5 ${
+                              isSelected
+                                ? "border-primary bg-primary/10 shadow-sm"
+                                : "border-border/50 bg-transparent hover:border-primary/40"
+                            }`}
+                          >
+                            <div className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                              isSelected ? "bg-primary border-primary text-primary-foreground" : "border-muted-foreground/40"
+                            }`}>
+                              {isSelected && <CheckCircle2 size={11} />}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <Icon size={13} className={isSelected ? "text-primary shrink-0" : "text-muted-foreground shrink-0"} />
+                                <span className="text-xs font-semibold text-foreground truncate">{opt.label}</span>
+                              </div>
+                              {opt.badge && (
+                                <span className="inline-block mt-1 text-[10px] font-bold text-emerald-500 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.5 rounded">
+                                  {opt.badge}
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {submitError && (
                     <div className="flex items-center gap-2 text-red-400 text-xs bg-red-400/10 border border-red-400/20 rounded-xl px-3 py-2">
                       <AlertCircle size={14} />
@@ -911,6 +982,11 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                           <span className="line-through opacity-70">${originalPrice.toLocaleString("es-AR")}</span>
                         )}
                         <span>Total: ${finalPrice.toLocaleString("es-AR")}</span>
+                        {paymentMethod === "Efectivo" && (
+                          <span className="text-[10px] font-bold bg-primary-foreground/20 px-1.5 py-0.5 rounded">
+                            10% OFF Efectivo
+                          </span>
+                        )}
                       </div>
                     )}
                   </button>
