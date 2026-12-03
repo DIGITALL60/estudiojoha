@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import { X, CheckCircle2, ChevronDown, MapPin, Instagram, MessageCircle, Clock, AlertCircle, Sparkles, Tag, Banknote, Landmark, CreditCard, Wallet } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { fetchAPI } from "@/lib/api";
@@ -57,6 +57,7 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
   const [loadingTimes, setLoadingTimes] = useState(false);
   const [loading, setLoading] = useState(false);
   const [submitError, setSubmitError] = useState("");
+  const [serviceWarning, setServiceWarning] = useState("");
   const [success, setSuccess] = useState(false);
   const [initialized, setInitialized] = useState(false);
 
@@ -111,15 +112,47 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
 
   useEffect(() => { loadData(); }, [publicInfoProp]);
 
+  const activeProfessionals = useMemo(
+    () => professionals.filter(p => norm(p.role) !== "admin"),
+    [professionals]
+  );
+
+  const canProfessionalPerformService = useCallback((p: Professional, svc: Service) => {
+    if (norm(p.role) === "admin") return false;
+    const hasExplicit = professionalServices.some(ps => ps.professionalId === p.id && ps.serviceId === svc.id);
+    if (hasExplicit) return true;
+    const hasAnyMapping = professionalServices.some(ps => ps.professionalId === p.id);
+    if (!hasAnyMapping) {
+      const cats = (p.role || "").split(",").map(r => norm(r.trim()));
+      return cats.includes(norm(svc.category));
+    }
+    return false;
+  }, [professionalServices]);
+
+  const professionalsByServiceId = useMemo(() => {
+    const map = new Map<string, Professional[]>();
+    for (const svc of services) {
+      map.set(svc.id, activeProfessionals.filter(p => canProfessionalPerformService(p, svc)));
+    }
+    return map;
+  }, [services, activeProfessionals, canProfessionalPerformService]);
+
+  const hasLoadedProfessionals = !dataLoading && activeProfessionals.length > 0;
+
   useEffect(() => {
     if (initialized || dataLoading || !initialServiceId || services.length === 0) return;
     const svc = services.find(s => s.id === initialServiceId);
     if (svc) {
-      setSelectedServices([svc]);
       setOpenCategory(svc.category);
+      const svcProfs = professionalsByServiceId.get(svc.id) ?? [];
+      if (hasLoadedProfessionals && svcProfs.length === 0) {
+        setServiceWarning(`"${svc.name}" no tiene una profesional asignada en este momento y no se puede reservar.`);
+      } else {
+        setSelectedServices([svc]);
+      }
     }
     setInitialized(true);
-  }, [initialized, dataLoading, initialServiceId, services]);
+  }, [initialized, dataLoading, initialServiceId, services, professionalsByServiceId, hasLoadedProfessionals]);
 
   useEffect(() => {
     if (selectedProfessional) {
@@ -176,21 +209,17 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
 
   const categories = useMemo(() => [...new Set(services.map(s => s.category))], [services]);
 
-  const filteredProfessionals = useMemo(() => professionals.filter(p => {
-    if (selectedServices.length === 0) return norm(p.role) !== "admin";
-    if (norm(p.role) === "admin") return false;
+  const filteredProfessionals = useMemo(() => {
+    if (selectedServices.length === 0) return activeProfessionals;
+    return activeProfessionals.filter(p =>
+      selectedServices.every(selSvc => canProfessionalPerformService(p, selSvc))
+    );
+  }, [activeProfessionals, selectedServices, canProfessionalPerformService]);
 
-    return selectedServices.every(selSvc => {
-      const hasExplicit = professionalServices.some(ps => ps.professionalId === p.id && ps.serviceId === selSvc.id);
-      if (hasExplicit) return true;
-      const hasAnyMapping = professionalServices.some(ps => ps.professionalId === p.id);
-      if (!hasAnyMapping) {
-        const cats = (p.role || "").split(",").map(r => norm(r.trim()));
-        return cats.includes(norm(selSvc.category));
-      }
-      return false;
-    });
-  }), [professionals, selectedServices, professionalServices]);
+  const servicesWithoutProf = useMemo(() => {
+    if (!hasLoadedProfessionals) return [];
+    return selectedServices.filter(s => (professionalsByServiceId.get(s.id)?.length ?? 0) === 0);
+  }, [hasLoadedProfessionals, selectedServices, professionalsByServiceId]);
 
   useEffect(() => {
     if (filteredProfessionals.length === 1) {
@@ -203,10 +232,18 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
   }, [filteredProfessionals, selectedProfessional]);
 
   const toggleService = (s: Service) => {
-    if (selectedServices.some(sel => sel.id === s.id)) {
+    const alreadySelected = selectedServices.some(sel => sel.id === s.id);
+    if (alreadySelected) {
       setSelectedServices(selectedServices.filter(sel => sel.id !== s.id));
+      setServiceWarning("");
     } else {
+      const svcProfs = professionalsByServiceId.get(s.id) ?? [];
+      if (hasLoadedProfessionals && svcProfs.length === 0) {
+        setServiceWarning(`"${s.name}" no tiene una profesional asignada en este momento y no se puede seleccionar.`);
+        return;
+      }
       setSelectedServices([...selectedServices, s]);
+      setServiceWarning("");
     }
     setSelectedProfessional(null);
     setSelectedDate("");
@@ -673,15 +710,96 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                   <div className="space-y-4">
                     {/* Chips for selected services */}
                     {selectedServices.length > 0 && (
-                      <div className="flex flex-wrap gap-2 mb-4">
-                        {selectedServices.map(sel => (
-                          <span key={sel.id} className="flex items-center gap-1.5 bg-primary/10 text-primary text-[10px] font-bold tracking-wide uppercase px-3 py-1.5 rounded-full">
-                            {sel.name}
-                            <button onClick={(e) => { e.stopPropagation(); toggleService(sel); }} className="hover:text-primary/70">
-                              <X size={12} />
-                            </button>
+                      <div className="space-y-1.5 mb-4">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            Servicios seleccionados ({selectedServices.length})
                           </span>
-                        ))}
+                          {selectedServices.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedServices([]);
+                                setSelectedProfessional(null);
+                                setSelectedDate("");
+                                setSelectedTime("");
+                                setSubmitError("");
+                                setServiceWarning("");
+                              }}
+                              className="text-[11px] text-muted-foreground hover:text-primary underline-offset-2 hover:underline"
+                            >
+                              Limpiar todo
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {selectedServices.map(sel => {
+                            const selHasNoProf = hasLoadedProfessionals && (professionalsByServiceId.get(sel.id)?.length ?? 0) === 0;
+                            return (
+                              <span
+                                key={sel.id}
+                                className={`flex items-center gap-1.5 text-[10px] font-bold tracking-wide uppercase px-3 py-1.5 rounded-full border ${
+                                  selHasNoProf
+                                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
+                                    : "bg-primary/10 text-primary border-primary/20"
+                                }`}
+                              >
+                                {selHasNoProf && <AlertCircle size={11} className="shrink-0" />}
+                                {sel.name}
+                                <button
+                                  type="button"
+                                  onClick={(e) => { e.stopPropagation(); toggleService(sel); }}
+                                  className="hover:opacity-70"
+                                  aria-label={`Quitar ${sel.name}`}
+                                >
+                                  <X size={12} />
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {serviceWarning && (
+                      <div className="flex items-start justify-between gap-2.5 text-amber-700 dark:text-amber-300 text-xs bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-3">
+                        <div className="flex items-start gap-2">
+                          <AlertCircle size={15} className="shrink-0 mt-0.5" />
+                          <span>{serviceWarning}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setServiceWarning("")}
+                          className="text-amber-600/70 hover:text-amber-600 dark:text-amber-400/70 dark:hover:text-amber-400 shrink-0"
+                          aria-label="Cerrar aviso"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    )}
+
+                    {selectedServices.length > 0 && hasLoadedProfessionals && filteredProfessionals.length === 0 && (
+                      <div className="flex flex-col gap-2 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-3 text-xs text-amber-700 dark:text-amber-300">
+                        <div className="flex items-start gap-2">
+                          <AlertCircle size={15} className="shrink-0 mt-0.5" />
+                          <span>
+                            {servicesWithoutProf.length > 0
+                              ? `No hay profesional asignado para: ${servicesWithoutProf.map(s => s.name).join(", ")}.`
+                              : "Ninguna profesional realiza todos los servicios seleccionados juntos. Quitá alguno para continuar."}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 pl-6">
+                          {selectedServices.map(sel => (
+                            <button
+                              key={sel.id}
+                              type="button"
+                              onClick={() => toggleService(sel)}
+                              className="inline-flex items-center gap-1 bg-background/70 hover:bg-background border border-amber-500/30 rounded-full px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors"
+                            >
+                              Quitar {sel.name} <X size={11} />
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     )}
 
@@ -689,17 +807,26 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                       <div className="grid grid-cols-2 gap-3">
                         {categories.map(cat => {
                           const catServices = services.filter(s => s.category === cat);
-                          const isSelected = selectedServices.some(sel => sel.category === cat);
+                          const catSelectedCount = selectedServices.filter(sel => sel.category === cat).length;
+                          const isSelected = catSelectedCount > 0;
                           return (
                             <button
                               key={cat}
-                              onClick={() => setOpenCategory(cat)}
+                              onClick={() => {
+                                setOpenCategory(cat);
+                                setServiceWarning("");
+                              }}
                               className={`flex flex-col items-start p-4 rounded-2xl border transition-all hover:border-primary/50 text-left ${
                                 isSelected ? "border-primary bg-primary/5" : "border-border/50 bg-card"
                               }`}
                             >
                               <span className="font-semibold text-sm text-foreground mb-1 leading-tight">{cat}</span>
-                              <span className="text-[10px] text-muted-foreground uppercase tracking-widest">{catServices.length} servicios</span>
+                              <span className="text-[10px] text-muted-foreground uppercase tracking-widest">
+                                {catServices.length} servicios
+                                {catSelectedCount > 0 && (
+                                  <span className="text-primary font-bold"> · {catSelectedCount} elegido{catSelectedCount > 1 ? "s" : ""}</span>
+                                )}
+                              </span>
                             </button>
                           );
                         })}
@@ -707,7 +834,10 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                     ) : (
                       <div className="border border-border/50 rounded-2xl overflow-hidden bg-card">
                         <button
-                          onClick={() => setOpenCategory(null)}
+                          onClick={() => {
+                            setOpenCategory(null);
+                            setServiceWarning("");
+                          }}
                           className="w-full p-4 flex items-center gap-3 text-left border-b border-border/50 bg-muted/20 hover:bg-muted/40 transition-colors"
                         >
                           <ChevronDown size={16} className="rotate-90 text-muted-foreground" />
@@ -719,19 +849,31 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                         <div className="p-2 space-y-1">
                           {services.filter(s => s.category === openCategory).map(s => {
                             const isSelected = selectedServices.some(sel => sel.id === s.id);
+                            const hasNoProf = hasLoadedProfessionals && (professionalsByServiceId.get(s.id)?.length ?? 0) === 0;
                             return (
                               <button
                                 key={s.id}
                                 onClick={() => toggleService(s)}
                                 className={`w-full p-4 rounded-xl flex items-center justify-between transition-colors text-left border ${
-                                  isSelected ? "border-primary bg-primary/5" : "border-transparent hover:bg-accent/10"
+                                  isSelected
+                                    ? "border-primary bg-primary/5"
+                                    : hasNoProf
+                                    ? "border-amber-500/25 bg-amber-500/5 opacity-80 hover:opacity-100"
+                                    : "border-transparent hover:bg-accent/10"
                                 }`}
                               >
                                 <div className="flex-1 min-w-0 pr-3">
                                   <p className={`text-sm font-medium ${isSelected ? "text-foreground" : "text-foreground/80"}`}>{s.name}</p>
-                                  <p className="text-xs text-muted-foreground mt-1 flex items-center gap-1">
-                                    <Clock size={10} /> {s.duration} min
-                                  </p>
+                                  <div className="flex flex-wrap items-center gap-2 mt-1">
+                                    <span className="text-xs text-muted-foreground flex items-center gap-1">
+                                      <Clock size={10} /> {s.duration} min
+                                    </span>
+                                    {hasNoProf && (
+                                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 rounded-full">
+                                        <AlertCircle size={10} /> Sin profesional asignado
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
                                 <div className="flex items-center gap-3 flex-shrink-0">
                                   {s.price > 0 && (
@@ -739,9 +881,15 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
                                       ${s.price.toLocaleString("es-AR")}
                                     </span>
                                   )}
-                                  <div className={`w-5 h-5 rounded-full border flex items-center justify-center ${isSelected ? "bg-primary border-primary" : "border-muted-foreground/30"}`}>
-                                    {isSelected && <CheckCircle2 size={12} className="text-primary-foreground" />}
-                                  </div>
+                                  {hasNoProf && !isSelected ? (
+                                    <div className="w-5 h-5 rounded-full border border-amber-500/40 bg-amber-500/10 flex items-center justify-center text-amber-600 dark:text-amber-400">
+                                      <AlertCircle size={12} />
+                                    </div>
+                                  ) : (
+                                    <div className={`w-5 h-5 rounded-full border flex items-center justify-center ${isSelected ? "bg-primary border-primary" : "border-muted-foreground/30"}`}>
+                                      {isSelected && <CheckCircle2 size={12} className="text-primary-foreground" />}
+                                    </div>
+                                  )}
                                 </div>
                               </button>
                             );
@@ -761,7 +909,11 @@ export default function BookingWizard({ onClose, initialServiceId, publicInfo: p
 
                 <div className="flex items-center gap-4 overflow-x-auto pb-4 scrollbar-thin">
                   {filteredProfessionals.length === 0 ? (
-                    <p className="text-xs text-muted-foreground">No hay profesionales disponibles para estos servicios.</p>
+                    <p className="text-xs text-muted-foreground">
+                      {selectedServices.length > 0 && hasLoadedProfessionals
+                        ? "Revisá el aviso de arriba y quitá alguno de los servicios para ver las profesionales disponibles."
+                        : "No hay profesionales disponibles para estos servicios."}
+                    </p>
                   ) : (
                     filteredProfessionals.map(p => {
                       const isSelected = selectedProfessional?.id === p.id;
